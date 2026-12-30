@@ -1,0 +1,201 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -51,6 +51,21 @@
+ 
+ EXC_VOID_1(tlib_set_breakpoint_exception_callback, void *, callback)
+ 
++void tlib_set_vector_catch_callback(void *callback)
++{
++    v7m_set_vector_catch_callback(callback);
++}
++
++EXC_VOID_1(tlib_set_vector_catch_callback, void *, callback)
++
++void tlib_schedule_reset_vector_catch(void)
++{
++    /* Renode has committed MSP and PC by the time it schedules this event. */
++    cpu->v7m.vector_catch_reset_pending = true;
++}
++
++EXC_VOID_0(tlib_schedule_reset_vector_catch)
++
+ uint32_t tlib_configure_fpu_exception_reporting(void *callback)
+ {
+     return vfp_configure_exception_reporting(cpu, callback);
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -106,6 +106,7 @@
+ #define BUS_FAULT_LSPERR      ((1 << 5) << BUS_FAULT_OFFSET)
+ #define BUS_FAULT_STKERR      ((1 << 4) << BUS_FAULT_OFFSET)
+ #define BUS_FAULT_UNSTKERR    ((1 << 3) << BUS_FAULT_OFFSET)
++#define BUS_FAULT_IMPRECISERR ((1 << 2) << BUS_FAULT_OFFSET)
+ #define BUS_FAULT_PRECISERR   ((1 << 1) << BUS_FAULT_OFFSET)
+ #define BUS_FAULT_IBUSERR     ((1 << 0) << BUS_FAULT_OFFSET)
+ #define BUS_FAULT_STATUS_MASK (0xff << BUS_FAULT_OFFSET)
+@@ -412,6 +413,7 @@
+         bool exception_return_tailchain;
+         uint32_t exception_return_type;
+         bool locked_up;
++        bool vector_catch_reset_pending;
+         //  Exception return can only happen from a special set of instructions,
+         //  described in RKPSS and RHPFG. This field specifies whether we just
+         //  executed such instruction
+@@ -574,6 +576,8 @@
+ #ifdef TARGET_PROTO_ARM_M
+ #define SUPPORTS_BUS_ACCESS_FAULTS
+ void v7m_set_breakpoint_exception_callback(uint32_t (*callback)(void));
++void v7m_set_vector_catch_callback(uint32_t (*callback)(uint32_t, uint32_t));
++bool v7m_consume_reset_vector_catch(CPUState *env);
+ void vfp_trigger_exception();
+ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint32_t));
+ void vfp_publish_exception_outputs(CPUState *env);
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -1869,7 +1869,82 @@
+ /* Each Renode CPU has its own native library. Host callback addresses are
+  * kept outside serialized CPU state and supplied again by the CPU model. */
+ static uint32_t (*v7m_breakpoint_exception_callback)(void);
++static uint32_t (*v7m_vector_catch_callback)(uint32_t, uint32_t);
++
++enum V7MVectorCatchMask {
++    V7M_VC_CORERESET = 1u << 0,
++    V7M_VC_MMERR = 1u << 4,
++    V7M_VC_NOCPERR = 1u << 5,
++    V7M_VC_CHKERR = 1u << 6,
++    V7M_VC_STATERR = 1u << 7,
++    V7M_VC_BUSERR = 1u << 8,
++    V7M_VC_INTERR = 1u << 9,
++    V7M_VC_SFERR = 1u << 11,
++};
++
++void v7m_set_vector_catch_callback(uint32_t (*callback)(uint32_t, uint32_t))
++{
++    v7m_vector_catch_callback = callback;
++}
++
++bool v7m_consume_reset_vector_catch(CPUState *env)
++{
++    env->v7m.vector_catch_reset_pending = false;
++    return v7m_vector_catch_callback && !env->v7m.locked_up && env->thumb &&
++           v7m_vector_catch_callback(ARMV7M_EXCP_RESET, V7M_VC_CORERESET);
++}
+ 
++static uint32_t v7m_vector_catch_cause(CPUState *env)
++{
++    /* Armv8-M R_XKMH: associate catch bits with the exception that is
++     * active at the committed vector and its sticky fault status.
++     * Renode's NVIC owns HFSR and classifies HardFault separately. */
++    uint32_t fault_status = env->v7m.fault_status[env->secure];
++    uint32_t cause = 0;
++    switch(env->v7m.exception) {
++        case ARMV7M_EXCP_MEM:
++            if(fault_status & (MEM_FAULT_IACCVIOL | MEM_FAULT_DACCVIOL)) {
++                cause |= V7M_VC_MMERR;
++            }
++            if(fault_status & (MEM_FAULT_MSTKERR | MEM_FAULT_MUNSTKERR | MEM_FAULT_MLSPERR)) {
++                cause |= V7M_VC_INTERR;
++            }
++            break;
++        case ARMV7M_EXCP_BUS:
++            if(env->v7m.bus_fault_status & (BUS_FAULT_IBUSERR | BUS_FAULT_PRECISERR | BUS_FAULT_IMPRECISERR)) {
++                cause |= V7M_VC_BUSERR;
++            }
++            if(env->v7m.bus_fault_status & (BUS_FAULT_STKERR | BUS_FAULT_UNSTKERR | BUS_FAULT_LSPERR)) {
++                cause |= V7M_VC_INTERR;
++            }
++            break;
++        case ARMV7M_EXCP_USAGE:
++            if(fault_status & USAGE_FAULT_NOCP) {
++                cause |= V7M_VC_NOCPERR;
++            }
++            if(fault_status & (USAGE_FAULT_UNALIGNED | USAGE_FAULT_DIVBYZERO)) {
++                cause |= V7M_VC_CHKERR;
++            }
++            if(fault_status & (USAGE_FAULT_UNDEFINSTR | USAGE_FAULT_INVSTATE | USAGE_FAULT_INVPC)) {
++                cause |= V7M_VC_STATERR;
++            }
++            if(fault_status & USAGE_FAULT_STKOF) {
++                cause |= V7M_VC_INTERR;
++            }
++            break;
++        case ARMV7M_EXCP_SECURE:
++            if(env->v7m.secure_fault_status & (SECURE_FAULT_INVEP | SECURE_FAULT_INVIS | SECURE_FAULT_INVER |
++                                               SECURE_FAULT_AUVIOL | SECURE_FAULT_INVTRAN | SECURE_FAULT_LSPERR |
++                                               SECURE_FAULT_LSERR)) {
++                cause |= V7M_VC_SFERR;
++            }
++            break;
++        default:
++            break;
++    }
++    return cause;
++}
++
+ void v7m_set_breakpoint_exception_callback(uint32_t (*callback)(void))
+ {
+     v7m_breakpoint_exception_callback = callback;
+@@ -2100,6 +2175,11 @@
+                 return;
+             }
+             uint32_t exception = v7m_breakpoint_exception_callback();
++            if(exception == UINT32_MAX) {
++                /* Halting debug leaves the breakpoint PC and ITSTATE live. */
++                env->exception_index = EXCP_RETURN_REQUEST;
++                return;
++            }
+             if(exception == 0) {
+                 v7m_enter_lockup(env, false);
+                 return;
+@@ -2419,6 +2499,15 @@
+     }
+ 
+     arm_announce_stack_change();
++
++    /* Context (including the final vector PC after any derived fault) is
++     * committed. Preserve it and return before executing the handler. */
++    if(unlikely(v7m_vector_catch_callback) && !env->v7m.locked_up) {
++        uint32_t cause = v7m_vector_catch_cause(env);
++        if((cause || env->v7m.exception == ARMV7M_EXCP_HARD) && v7m_vector_catch_callback(env->v7m.exception, cause)) {
++            env->exception_index = EXCP_RETURN_REQUEST;
++        }
++    }
+ }
+ #endif
+ 
+diff --git a/cpu-exec.c b/cpu-exec.c
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -308,6 +308,9 @@
+     uintptr_t next_tb;
+ 
+ #ifdef TARGET_PROTO_ARM_M
++    if(unlikely(env->v7m.vector_catch_reset_pending) && v7m_consume_reset_vector_catch(env)) {
++        return EXCP_RETURN_REQUEST;
++    }
+     if(env->v7m.locked_up &&
+        (!(env->interrupt_request & CPU_INTERRUPT_HARD) || tlib_nvic_find_pending_irq() != ARMV7M_EXCP_NMI)) {
+         /* Armv8-M ARM rules RMBTM and RHTVD: fetch, execution, and ITSTATE
+@@ -345,8 +348,8 @@
+                 } else {
+                     do_interrupt(env);
+                     if(env->exception_index != -1) {
+-                        if(env->exception_index == EXCP_LOCKUP) {
+-                            ret = EXCP_LOCKUP;
++                        if(env->exception_index == EXCP_LOCKUP || env->exception_index == EXCP_RETURN_REQUEST) {
++                            ret = env->exception_index;
+                             break;
+                         }
+                         if(env->exception_index == EXCP_WFI) {
+@@ -380,7 +383,8 @@
+                     if(process_interrupt(interrupt_request, env)) {
+                         next_tb = 0;
+                     }
+-                    if(env->exception_index == EXCP_DEBUG || env->exception_index == EXCP_WFI) {
++                    if(env->exception_index == EXCP_DEBUG || env->exception_index == EXCP_WFI ||
++                       env->exception_index == EXCP_RETURN_REQUEST) {
+                         cpu_loop_exit_without_hook(env);
+                     }
+                     env->exception_index = -1;

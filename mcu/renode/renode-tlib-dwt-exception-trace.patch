@@ -1,0 +1,92 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -57,6 +57,13 @@
+ }
+ 
+ EXC_VOID_1(tlib_set_vector_catch_callback, void *, callback)
++
++void tlib_set_dwt_exception_trace_callback(void *callback)
++{
++    v7m_set_dwt_exception_trace_callback(callback);
++}
++
++EXC_VOID_1(tlib_set_dwt_exception_trace_callback, void *, callback)
+ 
+ void tlib_schedule_reset_vector_catch(void)
+ {
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -580,6 +580,7 @@
+ #define SUPPORTS_BUS_ACCESS_FAULTS
+ void v7m_set_breakpoint_exception_callback(uint32_t (*callback)(void));
+ void v7m_set_vector_catch_callback(uint32_t (*callback)(uint32_t, uint32_t));
++void v7m_set_dwt_exception_trace_callback(void (*callback)(uint32_t, uint32_t));
+ bool v7m_consume_reset_vector_catch(CPUState *env);
+ void vfp_trigger_exception();
+ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint32_t));
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -1306,6 +1306,27 @@
+     return cp10_access == ARM_CPN_ACCESS_FULL || (cp10_access == ARM_CPN_ACCESS_PRIV && !user);
+ }
+ 
++/* DDI0553B.y F1.2.6, Exception Trace packet function field. */
++enum V7MDWTExceptionTraceKind {
++    V7M_DWT_EXCEPTION_ENTER = 1,
++    V7M_DWT_EXCEPTION_EXIT = 2,
++    V7M_DWT_EXCEPTION_RETURN = 3,
++};
++
++static void (*v7m_dwt_exception_trace_callback)(uint32_t, uint32_t);
++
++void v7m_set_dwt_exception_trace_callback(void (*callback)(uint32_t, uint32_t))
++{
++    v7m_dwt_exception_trace_callback = callback;
++}
++
++static inline void v7m_trace_exception(enum V7MDWTExceptionTraceKind kind, uint32_t exception)
++{
++    if(unlikely(v7m_dwt_exception_trace_callback)) {
++        v7m_dwt_exception_trace_callback(kind, exception);
++    }
++}
++
+ void do_v7m_exception_exit(CPUState *env)
+ {
+     uint32_t type;
+@@ -1351,8 +1372,12 @@
+ 
+     if(env->v7m.exception != 0) {
+         /* This ensures we properly complete banked secure exceptions */
+-        int completed_exception = v7m_exception_number_with_security(env, env->v7m.exception, exception_was_secure);
+-        if(!tlib_nvic_complete_irq(completed_exception) && validation_fault == 0) {
++        uint32_t exiting_exception = env->v7m.exception;
++        int completed_exception = v7m_exception_number_with_security(env, exiting_exception, exception_was_secure);
++        if(tlib_nvic_complete_irq(completed_exception)) {
++            /* Deactivation also precedes a tail-chain or an unstacking fault. */
++            v7m_trace_exception(V7M_DWT_EXCEPTION_EXIT, exiting_exception);
++        } else if(validation_fault == 0) {
+             /* ValidateExceptionReturn(): returning from an exception which
+              * is not active in the state selected by ES raises INVPC. */
+             env->v7m.fault_status[env->secure] |= USAGE_FAULT_INVPC;
+@@ -1607,6 +1632,8 @@
+         }
+     } else {
+         v7m_clear_exclusive_monitor(env);
++        /* Use the restored IPSR, including zero when returning to Thread. */
++        v7m_trace_exception(V7M_DWT_EXCEPTION_RETURN, env->v7m.exception);
+         if(unlikely(env->v7m.dwt_halt_pending)) {
+             env->exception_index = EXCP_RETURN_REQUEST;
+         }
+@@ -2512,6 +2539,8 @@
+             env->thumb = addr & 1;
+             /* Armv8-M RBPBR: taking an exception sets the WFE event register. */
+             env->event_register = 1;
++            /* Replacement exceptions only become visible with their final vector. */
++            v7m_trace_exception(V7M_DWT_EXCEPTION_ENTER, env->v7m.exception);
+             if(lockup_after_exception_taken) {
+                 v7m_enter_lockup(env, true);
+             }

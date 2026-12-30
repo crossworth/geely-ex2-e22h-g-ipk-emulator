@@ -1,0 +1,388 @@
+--- a/arch/translate-all.c
++++ b/arch/translate-all.c
+@@ -411,7 +411,8 @@
+     return cpu_restore_state_from_tb_ex(env, tb, searched_pc, false);
+ }
+ 
+-static inline int adjust_instructions_count(TranslationBlock *tb, bool include_last_instruction, int executed_instructions)
++static inline int adjust_instructions_count(CPUState *env, TranslationBlock *tb, bool include_last_instruction,
++                                            int executed_instructions)
+ {
+     if(executed_instructions == -1) {
+         return -1;
+@@ -421,24 +422,33 @@
+         executed_instructions--;
+     }
+ 
+-    if(executed_instructions != -1) {
+-        cpu->instructions_count_value += executed_instructions;
+-        cpu->instructions_count_total_value += executed_instructions;
+-        cpu->instructions_count_declaration = 0;
+-    }
+-
++    uint32_t unaccounted = (uint32_t)executed_instructions;
++    /* Remapping flash in an MMIO callback clears current_tb during the TLB flush.
++     * The return PC still identifies this block and its live declaration excludes the reported prefix. */
++    if((env->current_tb == tb || env->current_tb == NULL) && env->instructions_count_declaration &&
++       env->instructions_count_declaration <= tb->icount) {
++        const uint32_t accounted = tb->icount - env->instructions_count_declaration;
++        tlib_assert(accounted <= unaccounted);
++        unaccounted -= accounted;
++    }
++    env->instructions_count_value += unaccounted;
++    env->instructions_count_total_value += unaccounted;
++    env->instructions_count_declaration = 0;
++
++    /* Block-finished observers still need the total count for this TB. */
+     return executed_instructions;
+ }
+ 
+ int cpu_restore_state_and_restore_instructions_count(CPUState *env, TranslationBlock *tb, uintptr_t searched_pc,
+                                                      bool include_last_instruction)
+ {
+-    return adjust_instructions_count(tb, include_last_instruction, cpu_restore_state_from_tb_ex(env, tb, searched_pc, false));
++    return adjust_instructions_count(env, tb, include_last_instruction,
++                                     cpu_restore_state_from_tb_ex(env, tb, searched_pc, false));
+ }
+ 
+ int cpu_restore_state_to_next_instruction(CPUState *env, struct TranslationBlock *tb, uintptr_t searched_pc)
+ {
+-    return adjust_instructions_count(tb, false, cpu_restore_state_from_tb_ex(env, tb, searched_pc, true));
++    return adjust_instructions_count(env, tb, false, cpu_restore_state_from_tb_ex(env, tb, searched_pc, true));
+ }
+ 
+ void cpu_restore_state(CPUState *env, void *retaddr)
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -23,6 +23,7 @@
+ #include "infrastructure.h"
+ #include "tcg.h"
+ #include "atomic.h"
++#include "exports.h"
+ #include "tlib-alloc.h"
+ 
+ static bool virt_to_phys_mmu(target_ulong virtual, uint32_t access_type, bool nofault, uint16_t mmu_idx, target_ulong *physical)
+@@ -103,6 +104,7 @@
+ 
+ void TLIB_NORETURN cpu_loop_exit_without_hook(CPUState *env)
+ {
++    tlib_mmio_callback_host_pc = 0;
+     env->current_tb = NULL;
+     longjmp(env->jmp_env, 1);
+ }
+@@ -372,9 +374,10 @@
+                 cpu_sync_instructions_count(env);
+ 
+ #ifdef TARGET_PROTO_ARM_M
+-                if(unlikely(env->exception_index == EXCP_BKPT || env->exception_index == EXCP_RETURN_REQUEST)) {
+-                    /* Preserve the completed debug boundary before the
+-                     * external IRQ path can replace exception_index. */
++                if(unlikely(env->exception_index == EXCP_BKPT || env->exception_index == EXCP_RETURN_REQUEST ||
++                            env->exception_index == MMU_EXTERNAL_FAULT)) {
++                    /* A pending IRQ must not erase the boundary left by a
++                     * completed debug or MMIO access. */
+                     cpu_loop_exit_without_hook(env);
+                 }
+ #endif
+@@ -496,7 +499,7 @@
+                         /* Restore PC.  */
+                         cpu_pc_from_tb(env, tb);
+ #ifdef TARGET_PROTO_ARM_M
+-                        if(unlikely(env->exception_index == EXCP_RETURN_REQUEST)) {
++                        if(unlikely(env->exception_index == EXCP_RETURN_REQUEST || env->exception_index == MMU_EXTERNAL_FAULT)) {
+                             cpu_loop_exit_without_hook(env);
+                         }
+                         return cpu_exec_finish_interrupt(env);
+--- a/exports.c
++++ b/exports.c
+@@ -29,6 +29,7 @@
+ #include "exports.h"
+ 
+ __thread struct unwind_state unwind_state;
++__thread uintptr_t tlib_mmio_callback_host_pc;
+ 
+ static tcg_t stcg;
+ 
+@@ -93,6 +94,7 @@
+     //  Also do the C side of the exception unwinding process if it has beem requested
+     if(unlikely(unwind_state.need_jump)) {
+         unwind_state.need_jump = false;
++        tlib_mmio_callback_host_pc = 0;
+         longjmp(unwind_state.envs[unwind_state.env_idx], 1);
+     }
+ }
+@@ -377,15 +379,13 @@
+     }
+     cpu->instructions_count_limit = max_insns;
+ 
+-    uint32_t local_counter = 0;
+     int32_t result = EXCP_INTERRUPT;
+-    while((result == EXCP_INTERRUPT) && (cpu->instructions_count_limit > 0)) {
++    /* Keep unreported instructions available to callbacks in later cpu_exec
++     * iterations. Reading the count also consumes its share of this grant. */
++    while(result == EXCP_INTERRUPT && cpu->instructions_count_value < cpu->instructions_count_limit) {
+         result = cpu_exec(cpu);
+ 
+         cpu_sync_instructions_count(cpu);
+-        local_counter += cpu->instructions_count_value;
+-        cpu->instructions_count_limit -= cpu->instructions_count_value;
+-        cpu->instructions_count_value = 0;
+ 
+         if(cpu->exit_request) {
+             cpu->exit_request = 0;
+@@ -393,15 +393,54 @@
+         }
+     }
+ 
+-    //  we need to reset the instructions count value
+-    //  as this is might be accessed after calling `tlib_execute`
+-    //  to read the progress
+-    cpu->instructions_count_value = local_counter;
+-
++#ifdef TARGET_PROTO_ARM_M
++    /* INCLUDE_LAST uses MMU_EXTERNAL_FAULT internally until the access
++     * retires. A genuine external MMU fault is still reported to Renode. */
++    if(result == MMU_EXTERNAL_FAULT && !cpu->mmu_fault) {
++        return EXCP_RETURN_REQUEST;
++    }
++#endif
+     return result;
+ }
+ 
+ EXC_INT_1(int32_t, tlib_execute, int32_t, max_insns)
++
++int tlib_account_mmio_instruction_prefix(void)
++{
++    const uintptr_t host_pc = tlib_mmio_callback_host_pc;
++    if(!host_pc || !cpu || !cpu->current_tb) {
++        return 0;
++    }
++
++    TranslationBlock *tb = tb_find_pc(host_pc);
++    if(tb != cpu->current_tb || !cpu->instructions_count_declaration || cpu->instructions_count_declaration > tb->icount) {
++        return 0;
++    }
++
++    target_ulong data[TARGET_INSN_START_WORDS];
++    const int instruction = cpu_get_data_for_pc(cpu, tb, host_pc, /* pc_is_host */ true, data,
++                                               /* skip_current_instruction */ false);
++    if(instruction <= 0 || (uint32_t)instruction > tb->icount) {
++        return 0;
++    }
++
++    const uint32_t accounted = tb->icount - cpu->instructions_count_declaration;
++    const uint32_t prefix = (uint32_t)instruction - 1;
++    if(prefix < accounted) {
++        return 0;
++    }
++
++    /* The declaration holds the part of this TB still to be counted by
++     * normal retirement or early exit. All beats of one instruction see
++     * the same prefix and only the first can advance it. */
++    const uint32_t elapsed = prefix - accounted;
++    cpu->instructions_count_declaration -= elapsed;
++    cpu->instructions_count_value += elapsed;
++    cpu->instructions_count_total_value += elapsed;
++    return 1;
++}
++
++EXC_INT_0(int, tlib_account_mmio_instruction_prefix)
+ 
+ int tlib_restore_context(void);
+ 
+--- a/include/exports.h
++++ b/include/exports.h
+@@ -18,6 +18,11 @@
+ int32_t tlib_store_table_init(uintptr_t store_table_ptr, uint8_t store_table_bits);
+ void tlib_dispose(void);
+ uint64_t tlib_get_executed_instructions(void);
++/* Account instructions before the current translated data access. Returns
++ * one inside a live MMIO callback and zero outside it. Do not count the
++ * accessing instruction itself, even when it has multiple bus beats. */
++int tlib_account_mmio_instruction_prefix(void);
++extern __thread uintptr_t tlib_mmio_callback_host_pc;
+ void tlib_reset(void);
+ int32_t tlib_execute(uint32_t max_insns);
+ void tlib_request_translation_block_interrupt(int);
+--- a/include/softmmu_template.h
++++ b/include/softmmu_template.h
+@@ -25,6 +25,7 @@
+ #include <stdint.h>
+ #include "atomic.h"
+ #include "cpu.h"
++#include "exports.h"
+ 
+ extern void *global_retaddr;
+ 
+@@ -85,6 +86,8 @@
+     cpu->mem_io_vaddr = addr;
+     uint64_t cpustate = cpu_get_state_for_memory_transaction(env, physaddr, READ_ACCESS_TYPE);
+     unlock_dangling_locks(cpu);
++    const uintptr_t previous_mmio_host_pc = tlib_mmio_callback_host_pc;
++    tlib_mmio_callback_host_pc = READ_ACCESS_TYPE == ACCESS_INST_FETCH ? 0 : (uintptr_t)retaddr;
+ #if SHIFT == 0
+     res = tlib_read_byte(physaddr, cpustate);
+ #elif SHIFT == 1
+@@ -94,6 +97,7 @@
+ #else
+     res = tlib_read_quad_word(physaddr, cpustate);
+ #endif /* SHIFT > 2 */
++    tlib_mmio_callback_host_pc = previous_mmio_host_pc;
+     return res;
+ }
+ 
+@@ -405,6 +409,8 @@
+     }
+     /* TODO: added stuff ends */
+ #endif
++    const uintptr_t previous_mmio_host_pc = tlib_mmio_callback_host_pc;
++    tlib_mmio_callback_host_pc = (uintptr_t)retaddr;
+ #if SHIFT == 0
+     tlib_write_byte(physaddr, val, cpustate);
+ #elif SHIFT == 1
+@@ -414,6 +420,7 @@
+ #else
+     tlib_write_quad_word(physaddr, val, cpustate);
+ #endif /* SHIFT > 2 */
++    tlib_mmio_callback_host_pc = previous_mmio_host_pc;
+ }
+ 
+ __attribute__((always_inline)) inline void REGPARM glue(glue(__inner_st, SUFFIX), MMUSUFFIX)(target_ulong addr, DATA_TYPE val,
+--- a/tcg/tcg-op.h
++++ b/tcg/tcg-op.h
+@@ -204,6 +204,15 @@
+     tcg->disas_context->generate_block_exit_check = true;
+ }
+ 
++static inline void tcg_request_load_block_interrupt_check(void)
++{
++#ifdef TARGET_PROTO_ARM_M
++    /* Reads with peripheral side effects can shorten the current time grant.
++     * Check after the full load instruction has committed, like stores do. */
++    tcg_request_block_interrupt_check();
++#endif
++}
++
+ static inline TCGOpcodeEntry tcg_create_opcode_entry(const TCGOpcode opcode)
+ {
+     TCGOpcodeEntry entry = { .opcode = opcode };
+@@ -2912,6 +2921,7 @@
+ #if TCG_TARGET_REG_BITS == 32
+ static inline void tcg_gen_qemu_ld8u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld8u, ret, addr, mem_index);
+ #else
+@@ -2922,6 +2932,7 @@
+ 
+ static inline void tcg_gen_qemu_ld8s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld8s, ret, addr, mem_index);
+ #else
+@@ -2932,6 +2943,7 @@
+ 
+ static inline void tcg_gen_qemu_ld16u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld16u, ret, addr, mem_index);
+ #else
+@@ -2942,6 +2954,7 @@
+ 
+ static inline void tcg_gen_qemu_ld16s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld16s, ret, addr, mem_index);
+ #else
+@@ -2952,6 +2965,7 @@
+ 
+ static inline void tcg_gen_qemu_ld32u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld32, ret, addr, mem_index);
+ #else
+@@ -2962,6 +2976,7 @@
+ 
+ static inline void tcg_gen_qemu_ld32s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op3i_i32(INDEX_op_qemu_ld32, ret, addr, mem_index);
+ #else
+@@ -2972,6 +2987,7 @@
+ 
+ static inline void tcg_gen_qemu_ld64(TCGv_i64 ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_op4i_i32(INDEX_op_qemu_ld64, TCGV_LOW(ret), TCGV_HIGH(ret), addr, mem_index);
+ #else
+@@ -3038,26 +3054,31 @@
+ 
+ static inline void tcg_gen_qemu_ld8u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld8u, ret, addr, mem_index);
+ }
+ 
+ static inline void tcg_gen_qemu_ld8s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld8s, ret, addr, mem_index);
+ }
+ 
+ static inline void tcg_gen_qemu_ld16u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld16u, ret, addr, mem_index);
+ }
+ 
+ static inline void tcg_gen_qemu_ld16s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld16s, ret, addr, mem_index);
+ }
+ 
+ static inline void tcg_gen_qemu_ld32u(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld32, ret, addr, mem_index);
+ #else
+@@ -3067,6 +3088,7 @@
+ 
+ static inline void tcg_gen_qemu_ld32s(TCGv ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+ #if TARGET_LONG_BITS == 32
+     tcg_gen_qemu_ld_op(INDEX_op_qemu_ld32, ret, addr, mem_index);
+ #else
+@@ -3076,6 +3098,7 @@
+ 
+ static inline void tcg_gen_qemu_ld64(TCGv_i64 ret, TCGv addr, int mem_index)
+ {
++    tcg_request_load_block_interrupt_check();
+     tcg_gen_qemu_ld_op_i64(INDEX_op_qemu_ld64, ret, addr, mem_index);
+ }
+ 
+@@ -3223,6 +3246,7 @@
+ 
+ static inline void tcg_gen_qemu_ld_i32(TCGv_i32 val, TCGv addr, TCGArg idx, TCGMemOp memop)
+ {
++    tcg_request_load_block_interrupt_check();
+     TCGMemOp orig_memop;
+     tcg_gen_req_mo(TCG_MO_LD_LD | TCG_MO_ST_LD);
+     memop = tcg_canonicalize_memop(memop, 0, 0);
+@@ -3301,6 +3325,7 @@
+ 
+ static inline void tcg_gen_qemu_ld_i64(TCGv_i64 val, TCGv addr, TCGArg idx, TCGMemOp memop)
+ {
++    tcg_request_load_block_interrupt_check();
+     TCGMemOp orig_memop;
+ #if TCG_TARGET_REG_BITS == 32
+     if((memop & MO_SIZE) < MO_64) {

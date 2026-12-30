@@ -1,0 +1,273 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -123,7 +123,12 @@
+ 
+ /* Renode loads a separate native library for each CPU. These settings are
+  * owned by the DWT peripheral and restored by it with the host callback. */
+-static void (*dwt_instruction_match_callback)(uint32_t);
++static uint32_t (*dwt_instruction_match_callback)(uint32_t);
++
++enum DWTEventAction {
++    DWT_EVENT_PEND_MONITOR = 1u << 0,
++    DWT_EVENT_HALT = 1u << 1,
++};
+ static struct {
+     uint32_t first;
+     uint32_t last;
+@@ -168,19 +173,74 @@
+     return matches & dwt_instruction_range_mask;
+ }
+ 
++void tlib_request_dwt_halt_after_instruction(void)
++{
++    if(cpu->current_tb != NULL) {
++        cpu->v7m.dwt_halt_pending = true;
++    }
++}
++
++EXC_VOID_0(tlib_request_dwt_halt_after_instruction)
++
++static bool dwt_can_report_retirement(CPUState *env)
++{
++    return !env->mmu_fault &&
++           (env->exception_index < 0 || env->exception_index == EXCP_WFI ||
++            env->exception_index == MMU_EXTERNAL_FAULT ||
++            (env->exception_index == EXCP_RETURN_REQUEST && env->v7m.dwt_halt_pending));
++}
++
++static void dwt_exit_before_next_instruction(CPUState *env, uintptr_t host_pc, int exception)
++{
++    TranslationBlock *tb = tb_find_pc(host_pc);
++    if(tb != NULL) {
++        int executed = cpu_restore_state_to_next_instruction(env, tb, host_pc);
++        if(executed >= 0) {
++            if(env->block_finished_hook_present) {
++                tlib_on_block_finished(tb->pc, executed);
++            }
++            env->exception_index = exception;
++            cpu_loop_exit_without_hook(env);
++        }
++    }
++}
++
++void v7m_retire_dwt_halt(CPUState *env, uintptr_t host_pc)
++{
++    if(!dwt_can_report_retirement(env)) {
++        return;
++    }
++
++    /* An exception return instruction retires only after the exception frame
++     * has been consumed or the new vector has been committed. */
++    if(env->v7m.can_do_exception_return &&
++       ((in_handler_mode(env) && env->regs[15] >= ARM_M_EXC_RETURN_MIN) ||
++        (env->v7m.has_trustzone && env->regs[15] >= ARM_M_FNC_RETURN_MIN))) {
++        return;
++    }
++
++    if(host_pc) {
++        dwt_exit_before_next_instruction(env, host_pc, EXCP_RETURN_REQUEST);
++    }
++    env->exception_index = EXCP_RETURN_REQUEST;
++}
++
+ void HELPER(dwt_report_instruction_match)(CPUState *env, uint32_t pc)
+ {
+     /* Armv8-M RNQGR permits ignoring instructions that raised a synchronous exception. */
+-    if(!dwt_instruction_matching_enabled || (env->exception_index >= 0 && env->exception_index != EXCP_WFI)) {
++    if(!dwt_instruction_matching_enabled || !dwt_can_report_retirement(env)) {
+         return;
+     }
+     /* Recheck the address if the active instruction reprogrammed the DWT. */
+     uint32_t matches = dwt_instruction_matches_at(pc);
+     if(matches != 0) {
+-        dwt_instruction_match_callback(matches);
+-        /* A monitor exception can wake a matched WFI or WFE. Resolve the
+-         * sleep state before the CPU loop acknowledges the pending IRQ. */
+-        if(env->exception_index == EXCP_WFI && cpu_has_work(env)) {
++        uint32_t action = dwt_instruction_match_callback(matches);
++        if(action & DWT_EVENT_HALT) {
++            env->v7m.dwt_halt_pending = true;
++            v7m_retire_dwt_halt(env, 0);
++        }
++        /* Resolve sleep before the CPU loop acknowledges a monitor IRQ. */
++        if((action & DWT_EVENT_PEND_MONITOR) && env->exception_index == EXCP_WFI && cpu_has_work(env)) {
+             env->exception_index = -1;
+         }
+     }
+@@ -233,35 +293,25 @@
+     dwt_data_access_count = 0;
+     /* A completed MMIO transaction may already have requested a block
+      * exit after the instruction, represented by MMU_EXTERNAL_FAULT. */
+-    if(!count || !dwt_data_accesses_enabled || env->mmu_fault ||
+-       (env->exception_index >= 0 && env->exception_index != MMU_EXTERNAL_FAULT)) {
+-        return;
+-    }
+-
+-    uint32_t pending = 0;
++    if(!count || !dwt_data_accesses_enabled || !dwt_can_report_retirement(env)) {
++        return;
++    }
++
++    uint32_t action = 0;
+     for(uint32_t index = 0; index < count; index++) {
+-        pending |= dwt_data_access_callback(dwt_data_accesses[index].address, dwt_data_accesses[index].value,
+-                                            dwt_data_accesses[index].size, dwt_data_accesses[index].write);
+-    }
+-    if(!pending || !fallthrough || env->exception_index >= 0) {
+-        return;
+-    }
+-
+-    /* All managed callbacks have returned. If there is a following
+-     * instruction in this TB, restore its PC and ITSTATE and stop before
+-     * executing it. At the end of the TB, normal IRQ arbitration applies. */
+-    uintptr_t host_pc = (uintptr_t)GETPC();
+-    TranslationBlock *tb = tb_find_pc(host_pc);
+-    if(tb != NULL) {
+-        int executed = cpu_restore_state_to_next_instruction(env, tb, host_pc);
+-        if(executed >= 0) {
+-            if(env->block_finished_hook_present) {
+-                tlib_on_block_finished(tb->pc, executed);
+-            }
+-            env->exception_index = EXCP_INTERRUPT;
+-            cpu_loop_exit_without_hook(env);
+-        }
+-    }
++        action |= dwt_data_access_callback(dwt_data_accesses[index].address, dwt_data_accesses[index].value,
++                                           dwt_data_accesses[index].size, dwt_data_accesses[index].write);
++    }
++    if(action & DWT_EVENT_HALT) {
++        env->v7m.dwt_halt_pending = true;
++    }
++    if(env->v7m.dwt_halt_pending || !(action & DWT_EVENT_PEND_MONITOR) || !fallthrough || env->exception_index >= 0) {
++        return;
++    }
++
++    /* Leave after all managed callbacks have returned. A branch or the end
++     * of a block can use the normal IRQ arbitration. */
++    dwt_exit_before_next_instruction(env, (uintptr_t)GETPC(), EXCP_INTERRUPT);
+ }
+ #endif
+ 
+diff --git a/arch/arm/common.h b/arch/arm/common.h
+--- a/arch/arm/common.h
++++ b/arch/arm/common.h
+@@ -48,6 +48,7 @@
+         tcg_temp_free_i32(write);
+         tcg_temp_free_i32(size);
+         s->dwt_data_access = true;
++        tcg_request_block_interrupt_check();
+     }
+ }
+ 
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -415,6 +415,7 @@
+         bool locked_up;
+         bool vector_catch_reset_pending;
+         bool debug_step;
++        bool dwt_halt_pending;
+         uint32_t debug_step_exception;
+         //  Exception return can only happen from a special set of instructions,
+         //  described in RKPSS and RHPFG. This field specifies whether we just
+@@ -586,6 +587,7 @@
+ extern bool dwt_instruction_matching_enabled;
+ uint32_t dwt_instruction_matches_at(uint32_t pc);
+ extern bool dwt_data_accesses_enabled;
++void v7m_retire_dwt_halt(CPUState *env, uintptr_t host_pc);
+ 
+ bool need_fp_lazy_state_preservation(CPUState *env);
+ bool need_fp_context(CPUState *env);
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -1586,6 +1586,9 @@
+         }
+     } else {
+         v7m_clear_exclusive_monitor(env);
++        if(unlikely(env->v7m.dwt_halt_pending)) {
++            env->exception_index = EXCP_RETURN_REQUEST;
++        }
+     }
+ 
+     env->event_register = 1;
+@@ -1606,6 +1609,9 @@
+         deposit32(env->v7m.control[M_REG_COMMON], ARM_CONTROL_SFPA, 1, partialRETPSR & RETPSR_SFPA ? 1 : 0);
+     env->v7m.exception = partialRETPSR & 0x1ff;
+ 
++    if(unlikely(env->v7m.dwt_halt_pending)) {
++        env->exception_index = EXCP_RETURN_REQUEST;
++    }
+     env->event_register = 1;
+ 
+     tlib_printf(LOG_LEVEL_NOISY, "Secure return to 0x%08" PRIx32 ", xpsr: 0x%08" PRIx32, env->regs[15], xpsr_read(env));
+@@ -2502,6 +2508,9 @@
+ 
+     /* Context (including the final vector PC after any derived fault) is
+      * committed. Preserve it and return before executing the handler. */
++    if(unlikely(env->v7m.dwt_halt_pending) && !env->v7m.locked_up) {
++        env->exception_index = EXCP_RETURN_REQUEST;
++    }
+     if(unlikely(env->v7m.debug_step) && !env->v7m.locked_up) {
+         env->v7m.debug_step = false;
+         env->v7m.debug_step_exception = env->v7m.exception;
+diff --git a/cpu-exec.c b/cpu-exec.c
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -367,8 +367,8 @@
+                 cpu_sync_instructions_count(env);
+ 
+ #ifdef TARGET_PROTO_ARM_M
+-                if(unlikely(env->exception_index == EXCP_BKPT)) {
+-                    /* Route the synchronous guest breakpoint before the
++                if(unlikely(env->exception_index == EXCP_BKPT || env->exception_index == EXCP_RETURN_REQUEST)) {
++                    /* Preserve the completed debug boundary before the
+                      * external IRQ path can replace exception_index. */
+                     cpu_loop_exit_without_hook(env);
+                 }
+@@ -487,6 +487,9 @@
+                         /* Restore PC.  */
+                         cpu_pc_from_tb(env, tb);
+ #ifdef TARGET_PROTO_ARM_M
++                        if(unlikely(env->exception_index == EXCP_RETURN_REQUEST)) {
++                            cpu_loop_exit_without_hook(env);
++                        }
+                         return cpu_exec_finish_interrupt(env);
+ #else
+                         next_tb = 0;
+@@ -506,6 +509,15 @@
+         }
+     } /* for(;;) */
+ 
++#ifdef TARGET_PROTO_ARM_M
++    if(unlikely(env->v7m.dwt_halt_pending)) {
++        env->v7m.dwt_halt_pending = false;
++        if(ret == EXCP_RETURN_REQUEST) {
++            env->wfi = false;
++            env->wfe = false;
++        }
++    }
++#endif
+     cpu_exec_epilogue(env);
+ 
+     return ret;
+diff --git a/helper.c b/helper.c
+--- a/helper.c
++++ b/helper.c
+@@ -106,6 +106,15 @@
+ {
+     extern void *global_retaddr;
+ 
++#ifdef TARGET_PROTO_ARM_M
++    if(unlikely(env->v7m.dwt_halt_pending)) {
++        v7m_retire_dwt_halt(env, (uintptr_t)GETPC());
++        if(env->exception_index == EXCP_RETURN_REQUEST) {
++            return;
++        }
++    }
++#endif
++
+     if(unlikely(env->exception_index >= 0)) {
+         global_retaddr = GETPC();
+         interrupt_current_translation_block(env, env->exception_index);

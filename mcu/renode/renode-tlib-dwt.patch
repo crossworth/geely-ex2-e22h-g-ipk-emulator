@@ -1,0 +1,195 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -50,6 +50,71 @@ uint32_t tlib_configure_fpu_exception_reporting(void *callback)
+ }
+ 
+ EXC_INT_1(uint32_t, tlib_configure_fpu_exception_reporting, void *, callback)
++
++/* Renode loads a separate native library for each CPU. These settings are
++ * owned by the DWT peripheral and restored by it with the host callback. */
++static void (*dwt_instruction_match_callback)(uint32_t);
++static struct {
++    uint32_t first;
++    uint32_t last;
++} dwt_instruction_ranges[4];
++static uint32_t dwt_instruction_range_mask;
++bool dwt_instruction_matching_enabled;
++
++void tlib_set_dwt_instruction_match_callback(void *callback)
++{
++    dwt_instruction_match_callback = callback;
++    dwt_instruction_matching_enabled = callback != NULL && dwt_instruction_range_mask != 0;
++}
++
++EXC_VOID_1(tlib_set_dwt_instruction_match_callback, void *, callback)
++
++void tlib_set_dwt_instruction_range(uint32_t index, uint32_t first, uint32_t last)
++{
++    if(index >= ARRAY_SIZE(dwt_instruction_ranges)) {
++        return;
++    }
++    dwt_instruction_ranges[index].first = first;
++    dwt_instruction_ranges[index].last = last;
++    uint32_t bit = 1u << index;
++    if(first <= last) {
++        dwt_instruction_range_mask |= bit;
++    } else {
++        dwt_instruction_range_mask &= ~bit;
++    }
++    dwt_instruction_matching_enabled = dwt_instruction_match_callback != NULL && dwt_instruction_range_mask != 0;
++}
++
++EXC_VOID_3(tlib_set_dwt_instruction_range, uint32_t, index, uint32_t, first, uint32_t, last)
++
++uint32_t dwt_instruction_matches_at(uint32_t pc)
++{
++    uint32_t matches = 0;
++    for(uint32_t index = 0; index < ARRAY_SIZE(dwt_instruction_ranges); index++) {
++        if(pc >= dwt_instruction_ranges[index].first && pc <= dwt_instruction_ranges[index].last) {
++            matches |= 1u << index;
++        }
++    }
++    return matches & dwt_instruction_range_mask;
++}
++
++void HELPER(dwt_report_instruction_match)(CPUState *env, uint32_t pc)
++{
++    /* Armv8-M RNQGR permits ignoring instructions that raised a synchronous exception. */
++    if(!dwt_instruction_matching_enabled || (env->exception_index >= 0 && env->exception_index != EXCP_WFI)) {
++        return;
++    }
++    /* Recheck the address if the active instruction reprogrammed the DWT. */
++    uint32_t matches = dwt_instruction_matches_at(pc);
++    if(matches != 0) {
++        dwt_instruction_match_callback(matches);
++        /* A monitor exception can wake a matched WFI or WFE. Resolve the
++         * sleep state before the CPU loop acknowledges the pending IRQ. */
++        if(env->exception_index == EXCP_WFI && cpu_has_work(env)) {
++            env->exception_index = -1;
++        }
++    }
++}
+ #endif
+ 
+ uint32_t tlib_get_it_state()
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -185,6 +185,10 @@ typedef struct DisasContext {
+     bool eci_handled;
+     /* True if MVE insns are definitely not predicated by VPR or LTPSIZE */
+     bool mve_no_pred;
++#ifdef TARGET_PROTO_ARM_M
++    bool dwt_instruction_match;
++    uint32_t dwt_instruction_pc;
++#endif
+ } DisasContext;
+ 
+ /* ARM-specific interrupt pending bits.  */
+@@ -570,6 +574,8 @@ void cpsr_write(CPUState *env, uint32_t val, uint32_t mask);
+ void vfp_trigger_exception();
+ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint32_t));
+ void vfp_publish_exception_outputs(CPUState *env);
++extern bool dwt_instruction_matching_enabled;
++uint32_t dwt_instruction_matches_at(uint32_t pc);
+ 
+ bool need_fp_lazy_state_preservation(CPUState *env);
+ bool need_fp_context(CPUState *env);
+diff --git a/arch/arm/helper.h b/arch/arm/helper.h
+--- a/arch/arm/helper.h
++++ b/arch/arm/helper.h
+@@ -110,6 +110,7 @@ DEF_HELPER_2(vfp_set_fpscr, void, env, i32)
+ 
+ #ifdef TARGET_PROTO_ARM_M
+ DEF_HELPER_1(vfp_publish_exception_outputs, void, env)
++DEF_HELPER_2(dwt_report_instruction_match, void, env, i32)
+ DEF_HELPER_1(vfp_get_vpr_p0, i32, env)
+ DEF_HELPER_2(vfp_set_vpr_p0, void, env, i32)
+ DEF_HELPER_1(is_fpu_context_active, i32, env)
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -4358,8 +4358,29 @@ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
+     return 0;
+ }
+ 
++#ifdef TARGET_PROTO_ARM_M
++static void gen_dwt_instruction_match(DisasContext *s)
++{
++    if(s->dwt_instruction_match) {
++        TCGv_i32 pc = tcg_const_i32(s->dwt_instruction_pc);
++        gen_helper_dwt_report_instruction_match(cpu_env, pc);
++        tcg_temp_free_i32(pc);
++    }
++}
++#endif
++
+ static inline void gen_goto_tb(DisasContext *s, int n, uint32_t dest)
+ {
++#ifdef TARGET_PROTO_ARM_M
++    if(s->dwt_instruction_match) {
++        /* Commit the branch destination before publishing the watchpoint,
++         * then return to the CPU loop to arbitrate pending exceptions. */
++        gen_set_pc_im(dest);
++        gen_dwt_instruction_match(s);
++        gen_exit_tb_no_chaining(s->base.tb);
++        return;
++    }
++#endif
+     TranslationBlock *tb;
+ 
+     tb = s->base.tb;
+@@ -16660,6 +16681,13 @@ int disas_insn(CPUState *env, DisasContext *dc)
+ 
+     tcg_gen_insn_start(start_pc, pack_condexec(dc));
+ 
++#ifdef TARGET_PROTO_ARM_M
++    if(unlikely(dwt_instruction_matching_enabled) && dwt_instruction_matches_at(start_pc)) {
++        dc->dwt_instruction_match = true;
++        dc->dwt_instruction_pc = start_pc;
++    }
++#endif
++
+     if(unlikely(env->are_pre_opcode_execution_hooks_enabled)) {
+         generate_pre_opcode_execution_hook(env, start_pc, opcode);
+     }
+@@ -16799,6 +16827,11 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
+         gen_set_condexec_unconditional(dc);
+     }
+ 
++#ifdef TARGET_PROTO_ARM_M
++    if(dc->dwt_instruction_match) {
++        return 0;
++    }
++#endif
+     if((base->pc - (base->tb->pc & TARGET_PAGE_MASK)) >= TARGET_PAGE_SIZE) {
+         return 0;
+     }
+@@ -16828,6 +16861,9 @@ void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+         case DISAS_JUMP:
+         case DISAS_UPDATE:
+             /* indicate that the hash table must be used to find the next TB */
++#ifdef TARGET_PROTO_ARM_M
++            gen_dwt_instruction_match(dc);
++#endif
+             gen_exit_tb_no_chaining(dc->base.tb);
+             break;
+         case DISAS_TB_JUMP:
+@@ -16835,10 +16871,16 @@ void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+             break;
+         case DISAS_WFI:
+             gen_helper_wfi();
++#ifdef TARGET_PROTO_ARM_M
++            gen_dwt_instruction_match(dc);
++#endif
+             gen_exit_tb_no_chaining(dc->base.tb);
+             break;
+         case DISAS_WFE:
+             gen_helper_wfe();
++#ifdef TARGET_PROTO_ARM_M
++            gen_dwt_instruction_match(dc);
++#endif
+             gen_exit_tb_no_chaining(dc->base.tb);
+             break;
+         case DISAS_SWI:

@@ -1,0 +1,12 @@
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -2510,6 +2510,8 @@
+             v7m_clear_exclusive_monitor(env);
+             env->regs[15] = addr & 0xfffffffe;
+             env->thumb = addr & 1;
++            /* Armv8-M RBPBR: taking an exception sets the WFE event register. */
++            env->event_register = 1;
+             if(lockup_after_exception_taken) {
+                 v7m_enter_lockup(env, true);
+             }

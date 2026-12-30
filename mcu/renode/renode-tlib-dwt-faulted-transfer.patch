@@ -1,0 +1,144 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -250,8 +250,7 @@
+ bool dwt_data_accesses_enabled;
+ 
+ /* A Cortex-M instruction can transfer at most 32 doublewords. Keep the
+- * completed accesses until the instruction has finished, so a later fault
+- * cannot be overtaken by a monitor exception from an earlier beat. */
++ * completed accesses until retirement or synchronous exception delivery. */
+ static struct {
+     uint32_t address;
+     uint32_t value;
+@@ -282,29 +281,76 @@
+     uint32_t index = dwt_data_access_count++;
+     tlib_assert(index < ARRAY_SIZE(dwt_data_accesses));
+     dwt_data_accesses[index].address = address;
+-    dwt_data_accesses[index].value = size == 4 ? value : value & ((1u << (8 * size)) - 1u);
++    dwt_data_accesses[index].value = value;
+     dwt_data_accesses[index].size = size;
+     dwt_data_accesses[index].write = write;
+ }
+ 
+-void HELPER(dwt_retire_data_accesses)(CPUState *env, uint32_t fallthrough)
++static uint32_t dwt_report_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access)
++{
++    if(!dwt_data_accesses_enabled) {
++        return 0;
++    }
++
++    uint32_t action = dwt_data_access_callback(address, size == 4 ? value : value & ((1u << (8 * size)) - 1u), size, access);
++    if(action & DWT_EVENT_HALT) {
++        env->v7m.dwt_halt_pending = true;
++    }
++    return action;
++}
++
++void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access)
++{
++    dwt_report_data_access(env, address, value, size, access);
++}
++
++static uint32_t dwt_report_completed_data_accesses(CPUState *env)
+ {
+     uint32_t count = dwt_data_access_count;
+     dwt_data_access_count = 0;
++    uint32_t action = 0;
++    for(uint32_t index = 0; index < count; index++) {
++        action |= dwt_report_data_access(env, dwt_data_accesses[index].address, dwt_data_accesses[index].value,
++                                        dwt_data_accesses[index].size, dwt_data_accesses[index].write);
++    }
++    return action;
++}
++
++void v7m_report_faulted_dwt_data_accesses(CPUState *env)
++{
++    if(!dwt_data_access_count) {
++        return;
++    }
++
++    /* Translated memory operations record a beat only after it returns.
++     * Report completed beats without changing the fault PC or exception;
++     * EXCP_IRQ can carry a synchronous fault already pended by a helper. */
++    switch(env->exception_index) {
++        case EXCP_DATA_ABORT:
++        case EXCP_BUS_FAULT:
++        case EXCP_UNALIGNED:
++        case EXCP_STKOF:
++        case EXCP_SECURE:
++        case EXCP_IRQ:
++        case EXCP_LOCKUP:
++            dwt_report_completed_data_accesses(env);
++            break;
++        default:
++            /* A host breakpoint or an external MMU retry can replay an access. */
++            dwt_data_access_count = 0;
++            break;
++    }
++}
++
++void HELPER(dwt_retire_data_accesses)(CPUState *env, uint32_t fallthrough)
++{
+     /* A completed MMIO transaction may already have requested a block
+      * exit after the instruction, represented by MMU_EXTERNAL_FAULT. */
+-    if(!count || !dwt_data_accesses_enabled || !dwt_can_report_retirement(env)) {
+-        return;
+-    }
+-
+-    uint32_t action = 0;
+-    for(uint32_t index = 0; index < count; index++) {
+-        action |= dwt_data_access_callback(dwt_data_accesses[index].address, dwt_data_accesses[index].value,
+-                                           dwt_data_accesses[index].size, dwt_data_accesses[index].write);
+-    }
+-    if(action & DWT_EVENT_HALT) {
+-        env->v7m.dwt_halt_pending = true;
+-    }
++    if(!dwt_data_access_count || !dwt_can_report_retirement(env)) {
++        return;
++    }
++
++    uint32_t action = dwt_report_completed_data_accesses(env);
+     if(env->v7m.dwt_halt_pending || !(action & DWT_EVENT_PEND_MONITOR) || !fallthrough || env->exception_index >= 0) {
+         return;
+     }
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -587,6 +587,8 @@
+ extern bool dwt_instruction_matching_enabled;
+ uint32_t dwt_instruction_matches_at(uint32_t pc);
+ extern bool dwt_data_accesses_enabled;
++void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access);
++void v7m_report_faulted_dwt_data_accesses(CPUState *env);
+ void v7m_retire_dwt_halt(CPUState *env, uintptr_t host_pc);
+ 
+ bool need_fp_lazy_state_preservation(CPUState *env);
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -17047,8 +17047,7 @@
+ void gen_block_header_arch_action(TranslationBlock *tb)
+ {
+     if(unlikely(dwt_data_accesses_enabled)) {
+-        /* A synchronous fault or debugger stop can abandon an instruction
+-         * after it recorded an access but before its retirement callback. */
++        /* Each block starts with a fresh translated access buffer. */
+         gen_helper_dwt_discard_data_accesses();
+     }
+ }
+diff --git a/cpu-exec.c b/cpu-exec.c
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -338,6 +338,11 @@
+         if(setjmp(env->jmp_env) == 0) {
+             /* if an exception is pending, we execute it here */
+             if(env->exception_index >= 0) {
++#ifdef TARGET_PROTO_ARM_M
++                if(unlikely(dwt_data_accesses_enabled)) {
++                    v7m_report_faulted_dwt_data_accesses(env);
++                }
++#endif
+                 if(env->return_on_exception || env->exception_index >= EXCP_INTERRUPT) {
+                     /* exit request from the cpu execution loop */
+                     ret = env->exception_index;

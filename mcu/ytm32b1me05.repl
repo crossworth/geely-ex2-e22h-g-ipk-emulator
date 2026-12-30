@@ -1,0 +1,962 @@
+adc0: Analog.YuntuADC @ sysbus 0x40040000
+    clocks: ipc
+    clockIndex: 64
+    dma: dma
+    dmaRequest: 42
+    integration: cim
+    adcIndex: 0
+    pinControlA: pctrla
+    pinControlB: pctrlb
+    pinControlC: pctrlc
+    pinControlD: pctrld
+    pinControlE: pctrle
+    IRQ -> nvic@39
+    ConversionComplete -> tmu@30
+    WatchdogEvent -> tmu@31
+    init:
+        SynchronizeTimedAccesses
+        // PC1 supply monitor.
+        SetPadSample 9 0x900
+        // The logged 26 C boot corresponds to a one-half thermistor ratio.
+        SetPadSample 6 0xC00
+        SetPadSample 7 0x600
+
+adc1: Analog.YuntuADC @ sysbus 0x40041000
+    clocks: ipc
+    clockIndex: 65
+    dma: dma
+    dmaRequest: 43
+    integration: cim
+    adcIndex: 1
+    pinControlA: pctrla
+    pinControlB: pctrlb
+    pinControlC: pctrlc
+    pinControlD: pctrld
+    pinControlE: pctrle
+    IRQ -> nvic@40
+    ConversionComplete -> tmu@32
+    WatchdogEvent -> tmu@33
+    init:
+        SynchronizeTimedAccesses
+
+etmr0: Timers.YuntuEnhancedTimer @ sysbus 0x40049000
+    clocks: ipc
+    clockIndex: 73
+    dma: dma
+    dmaRequest: 36
+    mirrorOddOutputReadback: true // E503002, all eTMR instances on ME05.
+    [0-3] -> nvic@[99-102]
+    FaultIRQ -> nvic@103
+    IRQ -> nvic@104
+    InitTrigger -> tmu@22
+    ExtTrigger -> tmu@23
+    GlobalBase -> etmrGlobalBase0@0
+    init:
+        SynchronizeTimedAccesses
+
+etmr1: Timers.YuntuEnhancedTimer @ sysbus 0x4004A000
+    clocks: ipc
+    clockIndex: 74
+    dma: dma
+    dmaRequest: 20
+    separateDmaChannels: true
+    quadratureDecoder: true
+    mirrorOddOutputReadback: true
+    [0-3] -> nvic@[105-108]
+    FaultIRQ -> nvic@109
+    IRQ -> nvic@110
+    InitTrigger -> tmu@24
+    ExtTrigger -> tmu@25
+    GlobalBase -> etmrGlobalBase0@1
+    init:
+        SynchronizeTimedAccesses
+
+etmr2: Timers.YuntuEnhancedTimer @ sysbus 0x4004B000
+    clocks: ipc
+    clockIndex: 75
+    dma: dma
+    dmaRequest: 28
+    separateDmaChannels: true
+    quadratureDecoder: true
+    mirrorOddOutputReadback: true
+    [0-3] -> nvic@[111-114]
+    FaultIRQ -> nvic@115
+    IRQ -> nvic@116
+    InitTrigger -> tmu@26
+    ExtTrigger -> tmu@27
+    GlobalBase -> etmrGlobalBase0@2
+    init:
+        SynchronizeTimedAccesses
+
+etmr3: Timers.YuntuEnhancedTimer @ sysbus 0x4004C000
+    clocks: ipc
+    clockIndex: 76
+    dma: dma
+    dmaRequest: 37
+    wideCounter: true
+    mirrorOddOutputReadback: true
+    [0-3] -> nvic@[117-120]
+    FaultIRQ -> nvic@121
+    IRQ -> nvic@122
+    InitTrigger -> tmu@28
+    ExtTrigger -> tmu@29
+    GlobalBase -> etmrGlobalBase0@3
+    init:
+        SynchronizeTimedAccesses
+
+etmr4: Timers.YuntuEnhancedTimer @ sysbus 0x4004D000
+    clocks: ipc
+    clockIndex: 77
+    dma: dma
+    dmaRequest: 38
+    mirrorOddOutputReadback: true
+    [0-3] -> nvic@[123-126]
+    FaultIRQ -> nvic@127
+    IRQ -> nvic@128
+    InitTrigger -> tmu@69
+    ExtTrigger -> tmu@70
+    GlobalBase -> etmrGlobalBase1@0
+    init:
+        SynchronizeTimedAccesses
+
+etmr5: Timers.YuntuEnhancedTimer @ sysbus 0x4004E000
+    clocks: ipc
+    clockIndex: 78
+    dma: dma
+    dmaRequest: 39
+    mirrorOddOutputReadback: true
+    [0-3] -> nvic@[129-132]
+    FaultIRQ -> nvic@133
+    IRQ -> nvic@134
+    InitTrigger -> tmu@71
+    ExtTrigger -> tmu@72
+    GlobalBase -> etmrGlobalBase1@1
+    init:
+        SynchronizeTimedAccesses
+
+etmrGlobalBase0: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 4
+    -> cim@1
+
+etmrGlobalBase1: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 2
+    -> cim@2
+
+tmr0: Timers.YuntuTimer @ { sysbus 0x40054000; sysbus 0x40054800 }
+    clocks: ipc
+    clockIndex: 84
+    [0-3] -> nvic@[159-162]
+    init:
+        SynchronizeTimedAccesses
+
+periodicTimer: Timers.YuntuPeriodicTimer @ sysbus 0x4005A000
+    clocks: ipc
+    clockIndex: 90
+    Channel0 -> nvic@48
+    Channel1 -> nvic@49
+    Channel2 -> nvic@50
+    Channel3 -> nvic@51
+    Trigger0 -> tmu@17
+    Trigger1 -> tmu@18
+    Trigger2 -> tmu@19
+    Trigger3 -> tmu@20
+    init:
+        SynchronizeTimedAccesses
+
+lowPowerTimer: Timers.YuntuLowPowerTimer @ sysbus 0x4005D000
+    resetController: rcu
+    clocks: ipc
+    clockIndex: 93
+    gpioB: gpiob
+    gpioD: gpiod
+    gpioE: gpioe
+    muxB: pctrlb
+    muxD: pctrld
+    muxE: pctrle
+    IRQ -> wku@34 | nvic@58
+    CompareTrigger -> tmu@21
+    init:
+        SynchronizeTimedAccesses
+
+rtc: Timers.YuntuRTC @ sysbus 0x40060000
+    clock: scu
+    clocks: ipc
+    resetController: rcu
+    clockPort: gpioa
+    clockPins: pctrla
+    clockPin: 7
+    clockFunction: 4
+    outputPort: gpioc
+    outputPins: pctrlc
+    IRQ -> wku@32 | nvic@46
+    SecondIRQ -> wku@33 | nvic@47
+    AlarmTrigger -> tmu@43
+    SecondTrigger -> tmu@44
+    init:
+        SynchronizeTimedAccesses
+
+regfile: Memory.YuntuRegisterFile @ sysbus 0x40061000
+    resetController: rcu
+
+wku: Miscellaneous.YuntuWakeupUnit @ sysbus 0x40062000
+    power: pcu
+    resetController: rcu
+    clock: scu
+    portA: gpioa
+    resetPadMux: pctrla
+    portE: gpioe
+    clocks: ipc
+    clockIndex: 98
+    IRQ -> nvic@190
+    init:
+        SynchronizeTimedAccesses
+
+acmp0: Analog.YuntuACMP @ sysbus 0x40043000
+    clocks: ipc
+    clockIndex: 67
+    resetController: rcu
+    adc0: adc0
+    integration: cim
+    gpioA: gpioa
+    gpioD: gpiod
+    gpioE: gpioe
+    pinControlC: pctrlc
+    pinControlD: pctrld
+    pinControlE: pctrle
+    IRQ -> wku@35 | nvic@41
+    Output -> tmu@14 | etmrPads@0
+    init:
+        SynchronizeTimedAccesses
+
+ptu0: Timers.YuntuProgrammableTriggerUnit @ sysbus 0x40046000
+    clocks: ipc
+    clockIndex: 70
+    0 -> adc0@4 | tmu@34
+    [1-7] -> adc0@[5-11]
+    Pulse -> tmu@36
+    IRQ -> nvic@52
+    init:
+        SynchronizeTimedAccesses
+
+ptu1: Timers.YuntuProgrammableTriggerUnit @ sysbus 0x40047000
+    clocks: ipc
+    clockIndex: 71
+    0 -> adc1@4 | tmu@37
+    [1-7] -> adc1@[5-11]
+    Pulse -> tmu@39
+    IRQ -> nvic@68
+    init:
+        SynchronizeTimedAccesses
+
+tmu: Miscellaneous.YuntuTriggerMux @ sysbus 0x40048000
+    clocks: ipc
+    clockIndex: 72
+    [4-9] -> tmuPads@[0-5]
+    [12-15] -> adc0@[0-3]
+    [16-19] -> adc1@[0-3]
+    28 -> acmp0@0
+    40 -> etmr0@0
+    [41-43] -> etmrPads@[1-3]
+    44 -> etmr1@0
+    [45-47] -> etmrPads@[4-6]
+    48 -> etmr2@0
+    [49-51] -> etmrPads@[7-9]
+    52 -> etmr3@0
+    [53-55] -> etmrPads@[10-12]
+    56 -> ptu0@0
+    60 -> ptu1@0
+    100 -> lowPowerTimer@0
+    112 -> etmr4@0
+    116 -> etmr5@0
+    init:
+        SynchronizeRouteWrites
+
+tmuPads: GPIOPort.YuntuTMUPads @ sysbus
+    tmu: tmu
+    gpioA: gpioa
+    gpioB: gpiob
+    gpioC: gpioc
+    gpioD: gpiod
+    gpioE: gpioe
+    muxB: pctrlb
+    muxC: pctrlc
+    muxD: pctrld
+    muxE: pctrle
+    init:
+        SynchronizeInputWrites
+
+crc0: Miscellaneous.YuntuCRC @ sysbus 0x40065000
+    clocks: ipc
+    clockIndex: 101
+
+trng: Miscellaneous.YuntuTRNG @ sysbus 0x40066000
+    systemClock: scu
+    clocks: ipc
+    clockIndex: 102
+    frequency: 120000000
+    IRQ -> nvic@156
+    init:
+        SynchronizeTimedAccesses
+
+hcu: Miscellaneous.YuntuHCU @ sysbus 0x40067000
+    clocks: ipc
+    clockIndex: 103
+    dma: dma
+    inputRequest: 74
+    outputRequest: 75
+    IRQ -> nvic@157
+
+wdg0: Timers.YuntuWatchdog @ sysbus 0x4006A000
+    clock: scu
+    IRQ -> watchdogIRQ@0
+    ResetRequest -> rcu@1
+    init:
+        SynchronizeTimedAccesses
+
+ewdg0: Timers.YuntuExternalWatchdog @ sysbus 0x4006B000
+    clocks: ipc
+    clockIndex: 107
+    gpioA: gpioa
+    muxA: pctrla
+    gpioC: gpioc
+    muxC: pctrlc
+    gpioE: gpioe
+    muxE: pctrle
+    IRQ -> watchdogIRQ@1
+    init:
+        SynchronizeTimedWrites
+
+watchdogIRQ: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 2
+    -> nvic@22
+
+programFlash: Memory.YuntuProgramFlash @ sysbus 0x00000000
+    efm: efm
+
+efm: Memory.YuntuEFM @ { sysbus 0x40010000; sysbus 0x40010800 }
+    hcu: hcu
+    cpu: cpu
+    systemClock: scu
+    power: pcu
+    resetController: rcu
+    IRQ -> nvic@18
+    ErrorIRQ -> nvic@19
+    ECCIRQ -> nvic@21
+    init:
+        SynchronizeTimedAccesses
+
+dataFlash: Memory.YuntuDataFlash @ sysbus 0x00100000
+    efm: efm
+
+otp: Memory.YuntuOTP @ sysbus 0x10010000
+
+sram: Memory.YuntuSRAM @ sysbus 0x1FFF0000
+    emu: emu
+
+emu: Miscellaneous.YuntuEMU @ sysbus 0x40072000
+    cpu: cpu
+    clocks: ipc
+    clockIndex: 114
+    resetController: rcu
+    IRQ -> nvic@44
+    init:
+        SynchronizeTimedAccesses
+
+nvic: IRQControllers.YuntuNVIC @ sysbus 0xE000E000
+    systickFrequency: 48000000
+    IRQ -> cpu@0
+    InSleep -> dwt@1
+    InDeepSleep -> pcu@0 | systick@0
+    SystemResetRequest -> rcu@0
+    Lockup -> cim@0
+
+systick: Timers.YuntuSysTick @ sysbus
+    nvic: nvic
+    clock: scu
+    init:
+        SynchronizeTimedAccesses
+
+itm: Miscellaneous.YuntuITM @ sysbus 0xE0000000
+    cpu: cpu
+    nvic: nvic
+    clock: scu
+    resetController: rcu
+    init:
+        SynchronizeTimestampControl
+
+dwt: Miscellaneous.YuntuDWT @ sysbus 0xE0001000
+    nvic: nvic
+    clock: scu
+    cpu: cpu
+    resetController: rcu
+    itm: itm
+    init:
+        SynchronizeTimedAccesses
+
+fpb: Miscellaneous.YuntuFPB @ sysbus 0xE0002000
+    cpu: cpu
+    resetController: rcu
+
+cim: Miscellaneous.YuntuChipIntegration @ sysbus 0x4007B000
+    clock: scu
+    nvic: nvic
+    cpu: cpu
+    gpioD: gpiod
+    muxD: pctrld
+    ResetRequest -> rcu@2
+    FPUInterrupt -> nvic@17
+    SoftwareTrigger -> tmu@63
+    TimerTimeBase0 -> etmr0@4 | etmr1@4 | etmr2@4 | etmr3@4
+    TimerTimeBase1 -> etmr4@4 | etmr5@4
+    0 -> etmr0@1
+    1 -> etmr1@1
+    2 -> etmr2@1
+    3 -> etmr3@1
+    4 -> etmr4@1
+    5 -> etmr5@1
+    init:
+        SynchronizeTimedAccesses
+
+rcu: Miscellaneous.YuntuResetController @ { sysbus 0x4007F000; sysbus 0x4007F800 }
+    clock: scu
+    cpu: cpu
+    init:
+        ConnectResetPad gpioa pctrla
+        SynchronizePinFilterWrites
+
+pcu: Miscellaneous.YuntuPowerController @ { sysbus 0x4007E000; sysbus 0x4007E800 }
+    nvic: nvic
+    resetController: rcu
+    clock: scu
+    PowerDown -> wku@36
+    IRQ -> nvic@20
+    init:
+        SynchronizeInterruptWrites
+
+// The PPU mirror ends before the channel descriptors. Offset 0xC00 belongs to SLOCK.
+dma: DMA.YuntuDMA @ {
+    sysbus 0x40008000;
+    sysbus new Bus.BusRangeRegistration { address: 0x40008800; size: 0x400 }
+}
+    clocks: ipc
+    clockIndex: 8
+    power: pcu
+    [0-15] -> nvic@[0-15]
+    ErrorIRQ -> nvic@16
+    init:
+        SynchronizeTimedAccesses
+
+i2c0: I2C.YuntuI2C @ sysbus 0x40023000
+    clocks: ipc
+    clockIndex: 35
+    dma: dma
+    rxRequest: 44
+    txRequest: 45
+    MasterIRQ -> nvic@24
+    SlaveIRQ -> nvic@25
+    MasterTrigger -> tmu@55
+    TargetTrigger -> tmu@56
+    init:
+        SynchronizeTimedAccesses
+
+i2c1: I2C.YuntuI2C @ sysbus 0x40024000
+    clocks: ipc
+    clockIndex: 36
+    dma: dma
+    rxRequest: 8
+    txRequest: 9
+    MasterIRQ -> nvic@29
+    SlaveIRQ -> nvic@30
+    MasterTrigger -> tmu@67
+    TargetTrigger -> tmu@68
+    init:
+        SynchronizeTimedAccesses
+
+i2c2: I2C.YuntuI2C @ sysbus 0x40025000
+    clocks: ipc
+    clockIndex: 37
+    dma: dma
+    rxRequest: 70
+    txRequest: 71
+    MasterIRQ -> nvic@166
+    SlaveIRQ -> nvic@167
+    MasterTrigger -> tmu@85
+    TargetTrigger -> tmu@86
+    init:
+        SynchronizeTimedAccesses
+
+i2cPads: GPIOPort.YuntuI2CPads @ sysbus
+    i2c0: i2c0
+    i2c1: i2c1
+    i2c2: i2c2
+    gpioA: gpioa
+    gpioB: gpiob
+    gpioD: gpiod
+    gpioE: gpioe
+    muxA: pctrla
+    muxB: pctrlb
+    muxD: pctrld
+    muxE: pctrle
+
+spiPads: GPIOPort.YuntuSPIPads @ sysbus
+    muxA: pctrla
+    muxB: pctrlb
+    muxC: pctrlc
+    muxD: pctrld
+    muxE: pctrle
+    gpioA: gpioa
+    gpioB: gpiob
+    gpioC: gpioc
+    gpioD: gpiod
+    gpioE: gpioe
+
+spi0: SPI.YuntuSPI @ sysbus 0x4002A000
+    dma: dma
+    rxRequest: 14
+    txRequest: 15
+    clocks: ipc
+    clockIndex: 42
+    pads: spiPads
+    instance: 0
+    IRQ -> nvic@26
+    FrameTrigger -> tmu@59
+    ReceiveDataTrigger -> tmu@60
+    init:
+        SynchronizeTimedAccesses
+
+spi1: SPI.YuntuSPI @ sysbus 0x4002B000
+    dma: dma
+    rxRequest: 16
+    txRequest: 17
+    clocks: ipc
+    clockIndex: 43
+    pads: spiPads
+    instance: 1
+    IRQ -> nvic@27
+    FrameTrigger -> tmu@61
+    ReceiveDataTrigger -> tmu@62
+    init:
+        SynchronizeTimedAccesses
+
+spi2: SPI.YuntuSPI @ sysbus 0x4002C000
+    dma: dma
+    rxRequest: 18
+    txRequest: 19
+    clocks: ipc
+    clockIndex: 44
+    pads: spiPads
+    instance: 2
+    IRQ -> nvic@28
+    FrameTrigger -> tmu@77
+    ReceiveDataTrigger -> tmu@78
+    init:
+        SynchronizeTimedAccesses
+
+spi3: SPI.YuntuSPI @ sysbus 0x4002D000
+    dma: dma
+    rxRequest: 64
+    txRequest: 65
+    clocks: ipc
+    clockIndex: 45
+    pads: spiPads
+    instance: 3
+    IRQ -> nvic@168
+    FrameTrigger -> tmu@79
+    ReceiveDataTrigger -> tmu@80
+    init:
+        SynchronizeTimedAccesses
+
+spi4: SPI.YuntuSPI @ sysbus 0x4002E000
+    dma: dma
+    rxRequest: 0x42
+    txRequest: 0x43
+    clocks: ipc
+    clockIndex: 46
+    pads: spiPads
+    instance: 4
+    IRQ -> nvic@169
+    FrameTrigger -> tmu@81
+    ReceiveDataTrigger -> tmu@82
+    init:
+        SynchronizeTimedAccesses
+
+spi5: SPI.YuntuSPI @ sysbus 0x4002F000
+    dma: dma
+    rxRequest: 68
+    txRequest: 69
+    clocks: ipc
+    clockIndex: 47
+    pads: spiPads
+    instance: 5
+    IRQ -> nvic@170
+    FrameTrigger -> tmu@83
+    ReceiveDataTrigger -> tmu@84
+    init:
+        SynchronizeTimedAccesses
+
+gpioa: GPIOPort.YuntuGPIO @ sysbus 0x40011000
+    dma: dma
+    dmaSource: 49
+    clocks: ipc
+    mux: pctrla
+    IRQ -> nvic@59
+
+gpiob: GPIOPort.YuntuGPIO @ sysbus 0x40011100
+    dma: dma
+    dmaSource: 50
+    clocks: ipc
+    mux: pctrlb
+    IRQ -> nvic@60
+
+gpioc: GPIOPort.YuntuGPIO @ sysbus 0x40011200
+    dma: dma
+    dmaSource: 51
+    clocks: ipc
+    mux: pctrlc
+    IRQ -> nvic@61
+
+gpiod: GPIOPort.YuntuGPIO @ sysbus 0x40011300
+    dma: dma
+    dmaSource: 52
+    clocks: ipc
+    mux: pctrld
+    IRQ -> nvic@62
+
+gpioe: GPIOPort.YuntuGPIO @ sysbus 0x40011400
+    dma: dma
+    dmaSource: 53
+    clocks: ipc
+    mux: pctrle
+    IRQ -> nvic@63
+
+pctrla: GPIOPort.YuntuPinControl @ sysbus 0x40012000
+    clocks: ipc
+    clockIndex: 18
+
+pctrlb: GPIOPort.YuntuPinControl @ sysbus 0x40013000
+    clocks: ipc
+    clockIndex: 19
+
+pctrlc: GPIOPort.YuntuPinControl @ sysbus 0x40014000
+    clocks: ipc
+    clockIndex: 20
+
+pctrld: GPIOPort.YuntuPinControl @ sysbus 0x40015000
+    clocks: ipc
+    clockIndex: 21
+
+pctrle: GPIOPort.YuntuPinControl @ sysbus 0x40016000
+    clocks: ipc
+    clockIndex: 22
+
+etmrPads: GPIOPort.YuntuETMRPads @ sysbus
+    integration: cim
+    timer0: etmr0
+    timer1: etmr1
+    timer2: etmr2
+    timer3: etmr3
+    timer4: etmr4
+    timer5: etmr5
+    gpioA: gpioa
+    gpioB: gpiob
+    gpioC: gpioc
+    gpioD: gpiod
+    gpioE: gpioe
+    muxA: pctrla
+    muxB: pctrlb
+    muxC: pctrlc
+    muxD: pctrld
+    muxE: pctrle
+    init:
+        SynchronizeInputWrites
+
+clockOutput: GPIOPort.YuntuClockOutput @ sysbus
+    clock: scu
+    trng: trng
+    portB: gpiob
+    muxB: pctrlb
+    portE: gpioe
+    muxE: pctrle
+
+spiLink: SPI.YuntuSPILink @ sysbus
+    spi: spi4
+    portE: gpioe
+    pinControlC: pctrlc
+    pinControlD: pctrld
+    pinControlE: pctrle
+
+boardInputs: GPIOPort.YuntuBoardInputs @ sysbus
+    portA: gpioa
+    portB: gpiob
+    portC: gpioc
+    portD: gpiod
+    portE: gpioe
+    resetController: rcu
+    power: pcu
+    adc0: adc0
+    adc1: adc1
+    etmr1: etmr1
+    wakeup: wku
+    pinControlA: pctrla
+
+cpu: CPU.YuntuCortexM @ sysbus
+    cpuType: "cortex-m33"
+    nvic: nvic
+    numberOfMPURegions: 16
+    DebugHalt -> tmr0@0 | periodicTimer@0 | rtc@0 | wdg0@0 | dma@0 | etmr0@3 | etmr1@3 | etmr2@3 | etmr3@3 | etmr4@3 | etmr5@3
+    ProcessorClockStopped -> systick@1 | dwt@0 | itm@0
+
+can0: CAN.YuntuFlexCAN @ sysbus 0x40030000
+    power: pcu
+    supportsPretendedNetworking: true
+    clocks: ipc
+    clockIndex: 48
+    dma: dma
+    rxRequest: 54
+    pinControl: pctrle
+    rxPort: gpioe
+    rxPin: 4
+    txPin: 5
+    pinFunction: 5
+    ErrorWarning -> nvic@78
+    BusError -> nvic@79
+    WakeUp -> nvic@80
+    Mailbox0To15 -> can0LowMailboxIRQ@0
+    EnhancedFifoIRQ -> can0LowMailboxIRQ@1
+    Mailbox16To31 -> nvic@82
+    Mailbox32To47 -> nvic@83
+    Mailbox48To63 -> nvic@84
+    init:
+        SynchronizeTimedAccesses
+
+can1: CAN.YuntuFlexCAN @ sysbus 0x40034000
+    power: pcu
+    clocks: ipc
+    clockIndex: 52
+    dma: dma
+    rxRequest: 55
+    pinControl: pctrlc
+    rxPort: gpioc
+    rxPin: 6
+    txPin: 7
+    pinFunction: 3
+    ErrorWarning -> nvic@85
+    BusError -> nvic@86
+    WakeUp -> nvic@87
+    Mailbox0To15 -> can1LowMailboxIRQ@0
+    EnhancedFifoIRQ -> can1LowMailboxIRQ@1
+    Mailbox16To31 -> nvic@89
+    Mailbox32To47 -> nvic@90
+    Mailbox48To63 -> nvic@91
+    init:
+        SynchronizeTimedAccesses
+
+can2: CAN.YuntuFlexCAN @ sysbus 0x40038000
+    power: pcu
+    clocks: ipc
+    clockIndex: 56
+    dma: dma
+    rxRequest: 56
+    pinControl: pctrlc
+    rxPort: gpioc
+    rxPin: 16
+    txPin: 17
+    pinFunction: 3
+    ErrorWarning -> nvic@92
+    BusError -> nvic@93
+    WakeUp -> nvic@94
+    Mailbox0To15 -> can2LowMailboxIRQ@0
+    EnhancedFifoIRQ -> can2LowMailboxIRQ@1
+    Mailbox16To31 -> nvic@96
+    Mailbox32To47 -> nvic@97
+    Mailbox48To63 -> nvic@98
+    init:
+        SynchronizeTimedAccesses
+
+// The Yuntu SDK services the enhanced FIFO in the mailbox handler. The lowest group follows the analogous S32K3 routing.
+can0LowMailboxIRQ: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 2
+    -> nvic@81
+
+can1LowMailboxIRQ: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 2
+    -> nvic@88
+
+can2LowMailboxIRQ: Miscellaneous.CombinedInput @ none
+    numberOfInputs: 2
+    -> nvic@95
+
+can3: CAN.YuntuFlexCAN @ sysbus 0x4003C000
+    power: pcu
+    clocks: ipc
+    clockIndex: 60
+    dma: dma
+    rxRequest: 57
+    pinControl: pctrlc
+    rxPort: gpioc
+    rxPin: 0
+    txPin: 1
+    pinFunction: 4
+    numberOfMessageBuffers: 32
+    enhancedRxFifoSize: 0
+    ErrorWarning -> nvic@171
+    BusError -> nvic@172
+    WakeUp -> nvic@173
+    Mailbox0To15 -> nvic@174
+    Mailbox16To31 -> nvic@175
+    init:
+        SynchronizeTimedAccesses
+
+can4: CAN.YuntuFlexCAN @ sysbus 0x4003D000
+    power: pcu
+    clocks: ipc
+    clockIndex: 61
+    dma: dma
+    rxRequest: 58
+    pinControl: pctrlc
+    rxPort: gpioc
+    rxPin: 8
+    txPin: 9
+    pinFunction: 5
+    numberOfMessageBuffers: 32
+    enhancedRxFifoSize: 0
+    ErrorWarning -> nvic@178
+    BusError -> nvic@179
+    WakeUp -> nvic@180
+    Mailbox0To15 -> nvic@181
+    Mailbox16To31 -> nvic@182
+    init:
+        SynchronizeTimedAccesses
+
+can5: CAN.YuntuFlexCAN @ sysbus 0x4003E000
+    power: pcu
+    clocks: ipc
+    clockIndex: 62
+    dma: dma
+    rxRequest: 60
+    pinControl: pctrld
+    rxPort: gpiod
+    rxPin: 2
+    txPin: 3
+    pinFunction: 5
+    numberOfMessageBuffers: 32
+    enhancedRxFifoSize: 0
+    ErrorWarning -> nvic@185
+    BusError -> nvic@186
+    WakeUp -> nvic@187
+    Mailbox0To15 -> nvic@188
+    Mailbox16To31 -> nvic@189
+    init:
+        SynchronizeTimedAccesses
+
+linFlexDPads: GPIOPort.YuntuLINFlexDPads @ sysbus
+    muxA: pctrla
+    muxB: pctrlb
+    muxC: pctrlc
+    muxD: pctrld
+    muxE: pctrle
+    gpioA: gpioa
+    gpioB: gpiob
+    gpioC: gpioc
+    gpioD: gpiod
+    gpioE: gpioe
+
+linFlexD0: UART.YuntuLINFlexD @ sysbus 0x4001B000
+    clocks: ipc
+    clockIndex: 27
+    power: pcu
+    dma: dma
+    rxRequest: 2
+    txRequest: 3
+    pads: linFlexDPads
+    instance: 0
+    IRQ -> nvic@31
+    init:
+        SynchronizeTimedAccesses
+
+debugUart: UART.YuntuLINFlexD @ sysbus 0x4001C000
+    clocks: ipc
+    clockIndex: 28
+    power: pcu
+    dma: dma
+    rxRequest: 4
+    txRequest: 5
+    pads: linFlexDPads
+    instance: 1
+    IRQ -> nvic@33
+    init:
+        SynchronizeTimedAccesses
+
+linFlexD2: UART.YuntuLINFlexD @ sysbus 0x4001D000
+    clocks: ipc
+    clockIndex: 29
+    power: pcu
+    dma: dma
+    rxRequest: 6
+    txRequest: 7
+    pads: linFlexDPads
+    instance: 2
+    IRQ -> nvic@35
+    init:
+        SynchronizeTimedAccesses
+
+linFlexD3: UART.YuntuLINFlexD @ sysbus 0x4001E000
+    clocks: ipc
+    clockIndex: 30
+    power: pcu
+    dma: dma
+    rxRequest: 10
+    txRequest: 11
+    pads: linFlexDPads
+    instance: 3
+    IRQ -> nvic@163
+    init:
+        SynchronizeTimedAccesses
+
+socUart: UART.YuntuLINFlexD @ sysbus 0x4001F000
+    clocks: ipc
+    clockIndex: 31
+    power: pcu
+    dma: dma
+    rxRequest: 12
+    txRequest: 13
+    pads: linFlexDPads
+    instance: 4
+    IRQ -> nvic@164
+    init:
+        SynchronizeTimedAccesses
+
+linFlexD5: UART.YuntuLINFlexD @ sysbus 0x40020000
+    clocks: ipc
+    clockIndex: 32
+    power: pcu
+    dma: dma
+    rxRequest: 72
+    txRequest: 73
+    pads: linFlexDPads
+    instance: 5
+    IRQ -> nvic@165
+    init:
+        SynchronizeTimedAccesses
+
+intm: Miscellaneous.YuntuINTM @ sysbus 0x40071000
+    nvic: nvic
+    clocks: ipc
+    clockIndex: 113
+    IRQ -> nvic@158
+    init:
+        SynchronizeTimedAccesses
+
+scu: Miscellaneous.YuntuSystemClock @ { sysbus 0x4007C000; sysbus 0x4007C800 }
+    crystalFrequency: 16000000
+    fxoscStartupMicroseconds: 500 // Typical 24 MHz startup used as the board model's reference.
+    nvic: nvic
+    ClockMonitorIRQ -> nvic@57
+    ClockMonitorReset -> rcu@4
+    init:
+        SynchronizeClockWrites
+
+ipc: Miscellaneous.YuntuIPC @ { sysbus 0x4007D000; sysbus 0x4007D800 }
+    systemClock: scu
+    init:
+        SynchronizeClockWrites

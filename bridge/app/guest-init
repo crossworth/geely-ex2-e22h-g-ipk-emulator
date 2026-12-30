@@ -1,0 +1,141 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin:/usr/bin
+/bin/busybox mount -t devtmpfs devtmpfs /dev
+exec </dev/console >/dev/console 2>&1
+/bin/busybox --install -s /bin
+trap 'poweroff -f' EXIT
+syslogd -O /run/syslog -s 0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while IFS= read -r module; do
+    insmod "/modules/$module.ko"
+done < /modules/load-order
+
+find_disk() {
+    for device in /sys/block/vd*; do
+        if [ -r "$device/serial" ] && [ "$(cat "$device/serial")" = "$1" ]; then
+            echo "/dev/${device##*/}"
+            return 0
+        fi
+    done
+    echo "Virtio disk $1 was not found" >&2
+    return 1
+}
+
+firmware=$(find_disk IPK-FIRMWARE)
+[ "$(cat "/sys/block/${firmware##*/}/ro")" = 1 ]
+mount -t ext4 -o ro,noload "$firmware" /cluster
+printf 'IPK application version '
+cat /cluster/app_version
+
+cd /cluster/app
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+scene=$(cat /run/scene)
+if [ -f /run/original-mcu ]; then
+    if [ ! -c /dev/ttyAMA1 ]; then
+        echo 'QEMU second serial port did not appear' >&2
+        exit 1
+    fi
+    ln -s /dev/ttyAMA1 /dev/ttyHS0
+else
+    set -- "$(cat /run/turn)"
+    if [ "$scene" = live ]; then
+        control_port=
+        for attempt in $(seq 1 10); do
+            for port in /sys/class/virtio-ports/*; do
+                if [ -r "$port/name" ] && [ "$(cat "$port/name")" = ipk.control ]; then
+                    control_port="/dev/${port##*/}"
+                    break
+                fi
+            done
+            [ -c "$control_port" ] && break
+            sleep 1
+        done
+        if [ ! -c "$control_port" ]; then
+            echo 'QEMU VirtIO control port did not appear' >&2
+            exit 1
+        fi
+        set -- "$@" "$control_port"
+    fi
+    /run/ipk-mcu "$@" &
+    for attempt in 1 2 3 4 5; do
+        [ -c /dev/ttyHS0 ] && break
+        sleep 1
+    done
+fi
+if [ ! -c /dev/ttyHS0 ]; then
+    echo 'IPK UCOM endpoint failed to start' >&2
+    exit 1
+fi
+./Car_Info_RM >/run/car-info.log 2>&1 &
+./Cluster_Control_Process &
+if [ "$scene" = live ]; then
+    LD_PRELOAD=/run/ipk-audio.so ./Cluster_Audio_Process &
+fi
+
+export XDG_RUNTIME_DIR=/run
+renderer=$(cat /run/renderer)
+if [ "$renderer" = virgl ]; then
+    export EGL_PLATFORM=gbm IPK_VIRGL=1
+else
+    export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER="$renderer"
+fi
+if [ "$scene" = driving ]; then
+    export IPK_SKIP_STARTUP_DRAW=1
+elif [ "$scene" = live ]; then
+    export IPK_LIVE=1
+    video_device=/dev/fb0
+    [ "$renderer" != virgl ] || video_device=/dev/dri/card0
+    for attempt in $(seq 1 10); do
+        [ -c "$video_device" ] && break
+        sleep 1
+    done
+    if [ ! -c "$video_device" ]; then
+        dmesg | tail -n 30 >&2
+        echo "QEMU VirtIO display device did not appear: $video_device" >&2
+        exit 1
+    fi
+fi
+/usr/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3 \
+    --library-path /run/ipk-mesa:/usr/lib/arm-linux-gnueabihf:/usr/lib:/lib \
+    --preload /run/ipk-egl.so ./Cluster_Display_Process &
+display=$!
+if [ "$scene" = live ]; then
+    status=0
+    wait "$display" || status=$?
+    echo "IPK display exited with status $status" >&2
+    exit 1
+fi
+output=$(find_disk IPK-FRAME)
+if [ "$scene" = startup ]; then
+    (sleep 25 && touch /run/capture) &
+    deadline=55
+else
+    deadline=300
+fi
+for elapsed in $(seq 1 "$deadline"); do
+    if [ "$scene" = driving ] && [ ! -e /run/capture ] &&
+        grep -Eq 'work_mode changed: [0-9]+ ---> (1|8|9|10|11)([^0-9]|$)' /run/syslog; then
+        touch /run/capture
+    fi
+    if [ -s /run/frame.ppm ]; then
+        cat /run/frame.ppm > "$output"
+        sync
+        echo 'IPK frame delivered'
+        exit 0
+    fi
+    if ! kill -0 "$display" 2>/dev/null; then
+        status=0
+        wait "$display" || status=$?
+        echo "IPK display exited with status $status" >&2
+        break
+    fi
+    sleep 1
+done
+grep -vE 'SOC (RX|TX) Data' /run/syslog | tail -n 25 >&2
+dmesg | tail -n 5 >&2
+echo 'IPK display did not produce a frame' >&2
+exit 1

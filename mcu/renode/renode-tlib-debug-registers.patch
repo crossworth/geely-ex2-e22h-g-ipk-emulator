@@ -1,0 +1,37 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -66,6 +66,33 @@
+ 
+ EXC_VOID_0(tlib_schedule_reset_vector_catch)
+ 
++void tlib_set_debug_control(uint32_t value)
++{
++    /* DCRSR can write CONTROL even from an unprivileged halted context. */
++    const uint32_t banked = FIELD_MASK(V7M_CONTROL, nPRIV) | FIELD_MASK(V7M_CONTROL, SPSEL);
++    cpu->v7m.control[M_REG_NS] = (cpu->v7m.control[M_REG_NS] & ~banked) | (value & banked);
++    cpu->v7m.control[M_REG_COMMON] =
++        (cpu->v7m.control[M_REG_COMMON] & ~ARM_CONTROL_FPCA_MASK) | (value & ARM_CONTROL_FPCA_MASK);
++    switch_v7m_sp(cpu, is_using_process_sp_current(cpu));
++}
++
++EXC_VOID_1(tlib_set_debug_control, uint32_t, value)
++
++uint32_t tlib_get_debug_stack_limit(uint32_t process)
++{
++    return (process ? cpu->v7m.psplim[M_REG_NS] : cpu->v7m.msplim[M_REG_NS]) & V8M_STACK_LIMIT_MASK;
++}
++
++EXC_INT_1(uint32_t, tlib_get_debug_stack_limit, uint32_t, process)
++
++void tlib_set_debug_stack_limit(uint32_t process, uint32_t value)
++{
++    uint32_t *limit = process ? &cpu->v7m.psplim[M_REG_NS] : &cpu->v7m.msplim[M_REG_NS];
++    *limit = value & V8M_STACK_LIMIT_MASK;
++}
++
++EXC_VOID_2(tlib_set_debug_stack_limit, uint32_t, process, uint32_t, value)
++
+ uint32_t tlib_configure_fpu_exception_reporting(void *callback)
+ {
+     return vfp_configure_exception_reporting(cpu, callback);

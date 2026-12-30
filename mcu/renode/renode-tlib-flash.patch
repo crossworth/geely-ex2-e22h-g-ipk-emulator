@@ -1,0 +1,1418 @@
+--- a/exec.c
++++ b/exec.c
+@@ -726,21 +726,40 @@
+     return tb;
+ }
+ 
+-void helper_mark_tbs_as_dirty(CPUState *env, target_ulong pc, uint32_t access_width, uint32_t broadcast)
++static void mark_page_tbs_dirty(PageDesc *page, tb_page_addr_t address, uint32_t width)
+ {
+-    int n;
+-    PageDesc *p;
+-    tb_page_addr_t phys_page;
+-    TranslationBlock *tb, *tb_next;
+-    tb_page_addr_t tb_start, tb_end;
+-    target_ulong phys_pc;
++    for(TranslationBlock *entry = page->first_tb; entry;) {
++        int n = (uintptr_t)entry & 3;
++        TranslationBlock *tb = (TranslationBlock *)((uintptr_t)entry & ~3);
++        tb_page_addr_t start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
++        tb_page_addr_t end = start + tb->size;
++        if((start <= address && address < end) || (address <= start && start < address + width)) {
++            tb->dirty_flag = true;
++        }
++        entry = tb->page_next[n];
++    }
++}
+ 
++void mark_ram_store_dirty(tb_page_addr_t address, uint32_t width)
++{
++    if(cpu->tb_cache_disabled) {
++        return;
++    }
++    PageDesc *page = page_find(address >> TARGET_PAGE_BITS);
++    if(page != NULL) {
++        mark_page_tbs_dirty(page, address, width);
++    }
++}
++
++void helper_mark_tbs_as_dirty(CPUState *env, target_ulong pc, uint32_t access_width, uint32_t broadcast)
++{
+     if(cpu->tb_cache_disabled) {
+         return;
+     }
+ 
+     //  Try to find the page using the tlb contents
+-    phys_page = get_page_addr_code(cpu, pc, false);
++    tb_page_addr_t phys_page = get_page_addr_code(cpu, pc, false);
++    PageDesc *p;
+     if(phys_page == -1 || !(p = page_find(phys_page >> TARGET_PAGE_BITS))) {
+         if((env->current_tb != 0) && (pc < env->current_tb->pc) && (pc >= (env->current_tb->pc + env->current_tb->size))) {
+             //  we are not on the same mem page, the mapping just does not exist
+@@ -753,25 +772,13 @@
+             return;
+         }
+     }
+-    phys_pc = phys_page | (pc & ~TARGET_PAGE_MASK);
++    target_ulong phys_pc = phys_page | (pc & ~TARGET_PAGE_MASK);
+ 
+     if(broadcast && cpu->tb_broadcast_dirty) {
+         append_dirty_address(phys_pc);
+     }
+ 
+-    //  Below code is a simplified version of the `tb_invalidate_phys_page_range_inner` search
+-    tb = p->first_tb;
+-    while(tb != NULL) {
+-        n = (uintptr_t)tb & 3;
+-        tb = (TranslationBlock *)((uintptr_t)tb & ~3);
+-        tb_next = tb->page_next[n];
+-        tb_start = tb->page_addr[0] + (tb->pc & ~TARGET_PAGE_MASK);
+-        tb_end = tb_start + tb->size;
+-        if((tb_start <= phys_pc && phys_pc < tb_end) || (phys_pc <= tb_start && tb_start < phys_pc + access_width)) {
+-            tb->dirty_flag = true;
+-        }
+-        tb = tb_next;
+-    }
++    mark_page_tbs_dirty(p, phys_pc, access_width);
+ }
+ 
+ static inline bool tb_blocks_related(TranslationBlock *tb1, TranslationBlock *tb2)
+@@ -1183,7 +1190,8 @@
+     }
+ 
+     cpu_get_tb_cpu_state(env, &pc, &cs_base, &cpu_flags);
+-    tb_phys_invalidate(env->current_tb, -1);
++    // A callback can change the memory map and clear current_tb while this block is still running.
++    tb_phys_invalidate(tb, -1);
+     tb = tb_gen_code(env, pc, cs_base, cpu_flags, 0);
+     tb_phys_hash_insert(tb);
+ 
+@@ -1781,8 +1789,12 @@
+ 
+     code_address = address;
+ 
+-    if(is_io_accessed(env, vaddr)) {
++    const bool write_via_io = p && p->flags.write_via_io;
++    const bool data_via_io = is_io_accessed(env, vaddr);
++    if(write_via_io || data_via_io) {
+         iotlb = paddr;
++    }
++    if(data_via_io) {
+         address |= TLB_MMIO;
+     }
+ 
+@@ -1802,7 +1814,7 @@
+         te->addr_code = -1;
+     }
+     if(prot & PAGE_WRITE) {
+-        if((pd & ~TARGET_PAGE_MASK) == IO_MEM_ROM || (pd & IO_MEM_ROMD)) {
++        if(write_via_io || (pd & ~TARGET_PAGE_MASK) == IO_MEM_ROM || (pd & IO_MEM_ROMD)) {
+             /* Write access calls the I/O callback.  */
+             te->addr_write = address | TLB_MMIO;
+         } else if((pd & ~TARGET_PAGE_MASK) == IO_MEM_RAM && !p->flags.dirty) {
+--- a/exports.c
++++ b/exports.c
+@@ -312,7 +312,18 @@
+     return result;
+ }
+ 
++#ifdef TARGET_PROTO_ARM_M
++uint64_t tlib_get_executed_instructions_ex(void)
++{
++    DECLARE_ENV_PTR();
++    unwind_assert(local_state->env_idx >= 0 && local_state->env_idx < UNWIND_MAX_DEPTH - 1);
++    // Preserve wrapper-entry state. This counter access has no callbacks to unwind.
++    local_state->need_jump = false;
++    return tlib_get_executed_instructions();
++}
++#else
+ EXC_INT_0(uint64_t, tlib_get_executed_instructions)
++#endif
+ 
+ uint64_t tlib_get_total_executed_instructions()
+ {
+@@ -435,7 +446,19 @@
+ }
+ 
+ EXC_VOID_2(tlib_map_range, uint64_t, start_addr, uint64_t, length)
++
++void tlib_set_mapped_writes_via_io(uint64_t start_addr, uint64_t length)
++{
++    for(uint64_t offset = 0; offset < length; offset += TARGET_PAGE_SIZE) {
++        PhysPageDesc *page = phys_page_find((start_addr + offset) >> TARGET_PAGE_BITS);
++        if(page != NULL) {
++            page->flags.write_via_io = true;
++        }
++    }
++}
+ 
++EXC_VOID_2(tlib_set_mapped_writes_via_io, uint64_t, start_addr, uint64_t, length)
++
+ void tlib_unmap_range(uint64_t start, uint64_t end)
+ {
+     uint64_t new_start;
+--- a/include/cpu-common.h
++++ b/include/cpu-common.h
+@@ -88,6 +88,7 @@
+     /* Set while memory is mapped over an executable IO page, so that the
+        `executable_io_mem` flag can be restored once the page is unmapped. */
+     bool was_executable_io_mem : 1;
++    bool write_via_io : 1;
+ } PhysPageDescFlags;
+ 
+ typedef struct PhysPageDesc {
+--- a/include/exec-all.h
++++ b/include/exec-all.h
+@@ -291,6 +291,7 @@
+ extern int tb_invalidated_flag;
+ 
+ void mark_tbs_containing_pc_as_dirty(target_ulong addr, int access_width, int broadcast);
++void mark_ram_store_dirty(tb_page_addr_t address, uint32_t width);
+ void flush_dirty_addresses_list(void);
+ void append_dirty_address(uint64_t address);
+ 
+--- a/include/softmmu_template.h
++++ b/include/softmmu_template.h
+@@ -425,9 +425,20 @@
+     uintptr_t addend;
+ 
+ #ifndef SUPPORTS_HST_ATOMICS
+     //  Only needed for the old atomics implementation
++#ifdef TARGET_PROTO_ARM_M
++    atomic_memory_state_t *atomic_state = cpu->atomic_memory_state;
++    /* Only inspect the reservation count without the lock on a single core. */
++    if(unlikely(atomic_state != NULL &&
++                (atomic_state->number_of_registered_cpus > 1 || atomic_state->reservations_count != 0))) {
++        acquire_global_memory_lock(cpu);
++        register_address_access(cpu, addr);
++        release_global_memory_lock(cpu);
++    }
++#else
+     acquire_global_memory_lock(cpu);
+     register_address_access(cpu, addr);
+     release_global_memory_lock(cpu);
++#endif
+ #endif
+ 
+@@ -486,10 +497,16 @@
+ #endif
+ 
+             addend = cpu->tlb_table[mmu_idx][index].addend;
++            // A direct store has already resolved the backing RAM page in the data TLB.
++            tb_page_addr_t page = (addr + cpu->iotlb[mmu_idx][index]) & TARGET_PAGE_MASK;
+             glue(glue(st, SUFFIX), _raw)((uint8_t *)(uintptr_t)(addr + addend), val);
+             if(unlikely(cpu->tlib_is_on_memory_access_enabled != 0)) {
+                 tlib_assert(sizeof(val) <= sizeof(uint64_t));
+                 tlib_on_memory_access(CPU_PC(cpu), MEMORY_WRITE, addr, DATA_SIZE, (uint64_t)val);
++            }
++            if(likely(!cpu->tb_broadcast_dirty)) {
++                mark_ram_store_dirty(page | (addr & ~TARGET_PAGE_MASK), DATA_SIZE);
++                return;
+             }
+         }
+     } else {
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -34,6 +34,17 @@
+ 
+ EXC_INT_0(uint32_t, tlib_get_cpu_model_id)
+ 
++#ifdef TARGET_PROTO_ARM_M
++void tlib_set_nvic_priority_mask(uint32_t mask)
++{
++    cpu->nvic_unimplemented_priority_bits = 0xff & ~mask;
++    cpu->v7m.basepri[M_REG_NS] = implemented_basepri(cpu, cpu->v7m.basepri[M_REG_NS]);
++    cpu->v7m.basepri[M_REG_S] = implemented_basepri(cpu, cpu->v7m.basepri[M_REG_S]);
++}
++
++EXC_VOID_1(tlib_set_nvic_priority_mask, uint32_t, mask)
++#endif
++
+ uint32_t tlib_get_it_state()
+ {
+     return cpu->condexec_bits;
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -58,6 +58,7 @@
+ #define EXCP_SECURE         19 /* TrustZone Secure fault */
+ #define EXCP_DIV_0          20 /* Integer divide by zero fault */
+ #define EXCP_BUS_FAULT      21 /* Synchronous BusFault: precise data access or instruction fetch */
++#define EXCP_STKOF          22 /* Stack limit UsageFault */
+
+ #define ARMV7M_EXCP_RESET    1
+ #define ARMV7M_EXCP_NMI      2
+@@ -112,6 +113,7 @@
+ #define USAGE_FAULT_OFFSET     16
+ #define USAGE_FAULT_DIVBYZERO  (1 << 9) << USAGE_FAULT_OFFSET
+ #define USAGE_FAULT_UNALIGNED  (1 << 8) << USAGE_FAULT_OFFSET
++#define USAGE_FAULT_STKOF      (1 << 4) << USAGE_FAULT_OFFSET
+ #define USAGE_FAULT_NOCP       (1 << 3) << USAGE_FAULT_OFFSET
+ #define USAGE_FAULT_INVPC      (1 << 2) << USAGE_FAULT_OFFSET
+ #define USAGE_FAULT_INVSTATE   (1 << 1) << USAGE_FAULT_OFFSET
+@@ -513,13 +515,24 @@
+     /* Fields after CPU_COMMON are preserved on reset but not serialized as opposed to the ones before CPU_COMMON. */
+
+     TTable *cp_regs;
++#ifdef TARGET_PROTO_ARM_M
++    uint32_t nvic_unimplemented_priority_bits;
++#endif
+ } CPUState;
++
++#ifdef TARGET_PROTO_ARM_M
++static inline uint32_t implemented_basepri(CPUState *env, uint32_t value)
++{
++    return value & (0xff & ~env->nvic_unimplemented_priority_bits);
++}
++#endif
+
+ void switch_mode(CPUState *, int);
+
+ int cpu_handle_mmu_fault(CPUState *env, target_ulong address, int rw, int mmu_idx, int no_page_fault, target_phys_addr_t *paddr);
+
+ #define PRIMASK_EN 1
++#define V8M_STACK_LIMIT_MASK (~7u)
+
+ #define CPSR_M        (0x1f)
+ #define CPSR_T        (1 << 5)
+@@ -553,43 +566,6 @@
+
+ #ifdef TARGET_PROTO_ARM_M
+ #define SUPPORTS_BUS_ACCESS_FAULTS
+-/* Return the current xPSR value.  */
+-static inline uint32_t xpsr_read(CPUState *env)
+-{
+-    int ZF;
+-    ZF = (env->ZF == 0);
+-    return (env->NF & 0x80000000) | (ZF << 30) | (env->CF << 29) | ((env->VF & 0x80000000) >> 3) | (env->QF << 27) |
+-           (env->thumb << 24) | ((env->condexec_bits & 3) << 25) | ((env->condexec_bits & 0xfc) << 8) | env->v7m.exception;
+-}
+-
+-/* Set the xPSR.  Note that some bits of mask must be all-set or all-clear.  */
+-static inline void xpsr_write(CPUState *env, uint32_t val, uint32_t mask)
+-{
+-    if(mask & CPSR_NZCV) {
+-        env->ZF = (~val) & CPSR_Z;
+-        env->NF = val;
+-        env->CF = (val >> 29) & 1;
+-        env->VF = (val << 3) & 0x80000000;
+-    }
+-    if(mask & CPSR_Q) {
+-        env->QF = ((val & CPSR_Q) != 0);
+-    }
+-    if(mask & (1 << 24)) {
+-        env->thumb = ((val & (1 << 24)) != 0);
+-    }
+-    if(mask & CPSR_IT_0_1) {
+-        env->condexec_bits &= ~3;
+-        env->condexec_bits |= (val >> 25) & 3;
+-    }
+-    if(mask & CPSR_IT_2_7) {
+-        env->condexec_bits &= 3;
+-        env->condexec_bits |= (val >> 8) & 0xfc;
+-    }
+-    if(mask & 0x1ff) {
+-        env->v7m.exception = val & 0x1ff;
+-    }
+-}
+-
+ void vfp_trigger_exception();
+
+ bool need_fp_lazy_state_preservation(CPUState *env);
+@@ -897,6 +873,49 @@
+     return (env->features & (1u << feature)) != 0;
+ }
+
++#ifdef TARGET_PROTO_ARM_M
++/* Return the current xPSR value.  */
++static inline uint32_t xpsr_read(CPUState *env)
++{
++    int ZF;
++    ZF = (env->ZF == 0);
++    uint32_t ge = arm_feature(env, ARM_FEATURE_DSP) ? (env->GE << 16) : 0;
++    return (env->NF & 0x80000000) | (ZF << 30) | (env->CF << 29) | ((env->VF & 0x80000000) >> 3) | (env->QF << 27) |
++           (env->thumb << 24) | ((env->condexec_bits & 3) << 25) | ((env->condexec_bits & 0xfc) << 8) | ge | env->v7m.exception;
++}
++
++/* Set the xPSR.  Note that some bits of mask must be all-set or all-clear.  */
++static inline void xpsr_write(CPUState *env, uint32_t val, uint32_t mask)
++{
++    if(mask & CPSR_NZCV) {
++        env->ZF = (~val) & CPSR_Z;
++        env->NF = val;
++        env->CF = (val >> 29) & 1;
++        env->VF = (val << 3) & 0x80000000;
++    }
++    if(mask & CPSR_Q) {
++        env->QF = ((val & CPSR_Q) != 0);
++    }
++    if((mask & CPSR_GE) && arm_feature(env, ARM_FEATURE_DSP)) {
++        env->GE = (val & CPSR_GE) >> 16;
++    }
++    if(mask & (1 << 24)) {
++        env->thumb = ((val & (1 << 24)) != 0);
++    }
++    if(mask & CPSR_IT_0_1) {
++        env->condexec_bits &= ~3;
++        env->condexec_bits |= (val >> 25) & 3;
++    }
++    if(mask & CPSR_IT_2_7) {
++        env->condexec_bits &= 3;
++        env->condexec_bits |= (val >> 8) & 0xfc;
++    }
++    if(mask & 0x1ff) {
++        env->v7m.exception = val & 0x1ff;
++    }
++}
++#endif
++
+ /* Does the core conform to the the "MicroController" profile. e.g. Cortex-M3.
+    Note the M in older cores (eg. ARM7TDMI) stands for Multiply. These are
+    conventional cores (ie. Application or Realtime profile).  */
+@@ -1073,8 +1092,7 @@
+     //  The execution of an SEV instruction on any processor in the multiprocessor system.
+     bool event_pending = env->event_register;
+ #ifdef TARGET_PROTO_ARM_M
+-    //  Any exception entering the Pending state if SEVONPEND in the System Control Register is set.
+-    event_pending |= env->sev_on_pending && tlib_nvic_get_pending_masked_irq();
++    // NVIC latches SEVONPEND transitions in event_register.
+     //  An asynchronous exception at a priority that preempts any currently active exceptions.
+     event_pending |= is_interrupt_pending(env, CPU_INTERRUPT_HARD);
+ #else
+--- a/arch/arm/cpu_registers.c
++++ b/arch/arm/cpu_registers.c
+@@ -247,8 +247,9 @@
+     else if(reg_number == FPCCR_32) {
+         return fpccr_write(env, value, is_secure);
+     } else if(reg_number == BasePri_32) {
+-        cpu->v7m.basepri[is_secure] = value & 0xff;
+-        tlib_nvic_write_basepri(value & 0xff, is_secure);
++        value = implemented_basepri(cpu, value);
++        cpu->v7m.basepri[is_secure] = value;
++        tlib_nvic_write_basepri(value, is_secure);
+         return;
+     } else if(reg_number == PRIMASK_32) {
+         //  PRIMASK: b0: IRQ mask enabled/disabled, b1-b31: reserved.
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -3,6 +3,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+
++#include "atomic.h"
+ #include "bit_helper.h"
+ #include "cpu.h"
+ #include "helper.h"
+@@ -575,6 +576,17 @@
+     configuration_signals_apply(env);
+ }
+
++#ifdef TARGET_PROTO_ARM_M
++static void v7m_clear_exclusive_monitor(CPUState *env)
++{
++    env->exclusive_val = -1;
++    env->exclusive_high = -1;
++    if(env->atomic_memory_state != NULL) {
++        cancel_reservation(env);
++    }
++}
++#endif
++
+ void cpu_reset(CPUState *env)
+ {
+     uint32_t id = env->cp15.c0_cpuid;
+@@ -590,6 +602,24 @@
+     }
+     env->number_of_mpu_regions = number_of_mpu_regions;
+ #ifdef TARGET_PROTO_ARM_M
++    /* TakeReset() presets LR to an invalid exception return on Main Extension
++     * cores. The Thumb-2 feature alone also includes Baseline CPU models. */
++    switch(id) {
++        case ARM_CPUID_CORTEXM3:
++        case ARM_CPUID_CORTEXM4:
++        case ARM_CPUID_CORTEXM7:
++        case ARM_CPUID_CORTEXM33:
++        case ARM_CPUID_CORTEXM52:
++        case ARM_CPUID_CORTEXM55:
++        case ARM_CPUID_CORTEXM85:
++            env->regs[14] = UINT32_MAX;
++            break;
++        default:
++            break;
++    }
++    /* TakeReset() also clears a PE's reservation in the shared table,
++     * which survives a CPU-only reset. */
++    v7m_clear_exclusive_monitor(env);
+     env->number_of_idau_regions = number_of_idau_regions;
+     env->number_of_sau_regions = number_of_sau_regions;
+     if(was_locked_up) {
+@@ -801,6 +831,36 @@
+     return clz32(x);
+ }
+
++#ifdef TARGET_PROTO_ARM_M
++static inline uint32_t v8m_nonsecure_stack_limit(CPUState *env)
++{
++    uint32_t limit = is_using_process_sp_current(env) ? env->v7m.psplim[M_REG_NS] : env->v7m.msplim[M_REG_NS];
++    return limit & V8M_STACK_LIMIT_MASK;
++}
++
++static inline bool v8m_nonsecure_stack_limit_ignored(CPUState *env)
++{
++    return (env->v7m.ccr[M_REG_NS] & FIELD_MASK(V7M_CCR, STKOFHFNMIGN)) &&
++           (env->v7m.faultmask[M_REG_NS] || env->v7m.exception == ARMV7M_EXCP_NMI || env->v7m.exception == ARMV7M_EXCP_HARD);
++}
++
++void HELPER(v8m_check_stack_pointer)(CPUState *env, uint32_t sp)
++{
++    if(sp >= v8m_nonsecure_stack_limit(env) || v8m_nonsecure_stack_limit_ignored(env)) {
++        return;
++    }
++
++    env->exception_index = EXCP_STKOF;
++    cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
++}
++
++void HELPER(v7m_raise_unaligned)(CPUState *env)
++{
++    env->exception_index = EXCP_UNALIGNED;
++    cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
++}
++#endif
++
+ int32_t HELPER(sdiv)(CPUState *env, int32_t num, int32_t den)
+ {
+     if(den == 0) {
+@@ -1054,7 +1114,7 @@
+     return 1;
+ }
+
+-static int v7m_push(CPUState *env, uint32_t val)
++static int v7m_push(CPUState *env, uint32_t val, bool is_user)
+ {
+     uint32_t address = env->regs[13] - 4;
+     /* PushStack() allocates the complete frame even if a stacking access
+@@ -1064,7 +1124,7 @@
+     if(env->v7m.exception_phase_fault != 0) {
+         return 1;
+     }
+-    return v7m_store_helper(env, address, val, ARM_M_AT_STACK, !in_privileged_mode(env), env->secure);
++    return v7m_store_helper(env, address, val, ARM_M_AT_STACK, is_user, env->secure);
+ }
+
+ static uint32_t v7m_pop(CPUState *env)
+@@ -1219,6 +1279,12 @@
+     cpu_loop_exit_without_hook(env);
+ }
+
++static bool v7m_fp_cpacr_allows_access(CPUState *env, bool secure, bool user)
++{
++    uint32_t cp10_access = (env->v7m.cpacr[secure] & ARM_CPACR_CP10_MASK) >> ARM_CPACR_CP10;
++    return cp10_access == ARM_CPN_ACCESS_FULL || (cp10_access == ARM_CPN_ACCESS_PRIV && !user);
++}
++
+ void do_v7m_exception_exit(CPUState *env)
+ {
+     uint32_t type;
+@@ -1441,8 +1507,8 @@
+             env->v7m.fpccr[env->secure] ^= ARM_FPCCR_LSPACT_MASK;
+             env->regs[13] += fp_frame_size;
+         } else {
+-            if(~env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK) {
+-                /* FPU is disabled, raise Usage Fault without consuming the frame  */
++            if(!v7m_fp_cpacr_allows_access(env, env->secure, unstack_is_user) ||
++               !(env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK)) {
+                 /* RRXJC: a failed permission check before FP unstacking
+                  * generates NOCP and leaves the frame available to the
+                  * derived tail-chained exception. */
+@@ -1518,6 +1584,8 @@
+             env->exception_index = EXCP_IRQ;
+             cpu_loop_exit_without_hook(env);
+         }
++    } else {
++        v7m_clear_exclusive_monitor(env);
+     }
+
+     env->event_register = 1;
+@@ -1611,15 +1679,26 @@
+     bool is_secure = !!(env->v7m.fpccr[M_REG_S] & ARM_FPCCR_S_MASK);
+     /* Save FP state if FPCCR.LSPACT is set  */
+     if(unlikely(need_fp_lazy_state_preservation(env))) {
++        bool treat_secure;
++        uint32_t owner_fpccr = env->v7m.fpccr[is_secure];
++        bool owner_is_user = owner_fpccr & FIELD_MASK(V7M_FPCCR, USER);
++        bool access_denied = !v7m_fp_cpacr_allows_access(env, is_secure, owner_is_user);
++        if(!access_denied && arm_feature(env, ARM_FEATURE_V8) && (owner_fpccr & FIELD_MASK(V7M_FPCCR, SPLIMVIOL))) {
++            goto preservation_complete;
++        }
+         /* Bits[0:2] are RES0 (range inclusive) */
+         uint32_t address = env->v7m.fpcar[is_secure] & ARM_FPCAR_ADDRESS_MASK;
+         /* Remember, we operate with double-precision aliases here
+          * so for D7, up to S14, S15 are preserved, and so on
+          */
+-        bool failed = false;
++        bool failed = access_denied;
+         env->v7m.exception_phase = V7M_EXCEPTION_PHASE_LAZY_FP;
+         env->v7m.exception_phase_fault = 0;
+-        for(int i = 0; i < 8; ++i) {
++        if(access_denied) {
++            env->v7m.fault_status[is_secure] |= USAGE_FAULT_NOCP;
++            env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, is_secure);
++        }
++        for(int i = 0; !failed && i < 8; ++i) {
+             if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure) ||
+                !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure)) {
+                 failed = true;
+@@ -1681,7 +1760,8 @@
+             }
+         }
+
+-        bool treat_secure = env->v7m.fpccr[M_REG_COMMON] & FIELD_MASK(V7M_FPCCR, TS);
++preservation_complete:
++        treat_secure = env->v7m.fpccr[M_REG_COMMON] & FIELD_MASK(V7M_FPCCR, TS);
+         invalidate_vfp_regs(env, is_secure && treat_secure, is_secure && treat_secure);
+
+         /* Rule ITWPT: Arm recommends that when performing lazy Floating-point state preservation both the Secure and Non-secure
+@@ -1719,21 +1799,21 @@
+     fp_lsp_create_context(env);
+ }
+
+-static inline void fpccr_update(CPUState *env, uint32_t frameptr, int original_exception)
++static inline uint32_t fpccr_owner_flags(CPUState *env)
+ {
++    return (in_user_mode(env) ? FIELD_MASK(V7M_FPCCR, USER) : 0) |
++           (!in_handler_mode(env) ? FIELD_MASK(V7M_FPCCR, THREAD) : 0);
++}
++
++static inline void fpccr_update(CPUState *env, uint32_t frameptr, int original_exception, uint32_t owner_flags)
++{
+     bool is_secure = env->secure;
+     /* Set address of the FP frame on the stack */
+     env->v7m.fpcar[is_secure] = frameptr & ARM_FPCAR_ADDRESS_MASK;
+
+-    /* Mark that Lazy Floating Point preservation will happen */
+-    env->v7m.fpccr[is_secure] |= FIELD_MASK(V7M_FPCCR, LSPACT);
+-
+-    /* TODO: Check if SP violates the current stack limit and set SPLIMVIOL accordingly */
+-
+-    /* Update fields to information about the current CPU state */
++    uint32_t owner_mask = FIELD_MASK(V7M_FPCCR, USER) | FIELD_MASK(V7M_FPCCR, THREAD) | FIELD_MASK(V7M_FPCCR, SPLIMVIOL);
++    env->v7m.fpccr[is_secure] = (env->v7m.fpccr[is_secure] & ~owner_mask) | owner_flags | ARM_FPCCR_LSPACT_MASK;
+     env->v7m.fpccr[M_REG_COMMON] = FIELD_DP32(env->v7m.fpccr[M_REG_COMMON], V7M_FPCCR, S, is_secure);
+-    env->v7m.fpccr[is_secure] = FIELD_DP32(env->v7m.fpccr[is_secure], V7M_FPCCR, USER, in_user_mode(env));
+-    env->v7m.fpccr[is_secure] = FIELD_DP32(env->v7m.fpccr[is_secure], V7M_FPCCR, THREAD, !in_handler_mode(env));
+
+     /* UpdateFPCCR() snapshots whether every fault class could have preempted
+      * the context owning this FP state. The NVIC model acknowledges an exception
+@@ -1905,21 +1985,21 @@
+                 bool additional_state_already_present = do_tailchain && !previous_exception_was_secure;
+                 if((*lr & ARM_EXC_RETURN_DCRS_MASK) && !additional_state_already_present) {
+                     tlib_printf(LOG_LEVEL_NOISY, "Pushing additional state context registers on stack");
+-                    stack_status |= v7m_push(env, env->regs[11]);
+-                    stack_status |= v7m_push(env, env->regs[10]);
+-                    stack_status |= v7m_push(env, env->regs[9]);
+-                    stack_status |= v7m_push(env, env->regs[8]);
+-                    stack_status |= v7m_push(env, env->regs[7]);
+-                    stack_status |= v7m_push(env, env->regs[6]);
+-                    stack_status |= v7m_push(env, env->regs[5]);
+-                    stack_status |= v7m_push(env, env->regs[4]);
++                    stack_status |= v7m_push(env, env->regs[11], false);
++                    stack_status |= v7m_push(env, env->regs[10], false);
++                    stack_status |= v7m_push(env, env->regs[9], false);
++                    stack_status |= v7m_push(env, env->regs[8], false);
++                    stack_status |= v7m_push(env, env->regs[7], false);
++                    stack_status |= v7m_push(env, env->regs[6], false);
++                    stack_status |= v7m_push(env, env->regs[5], false);
++                    stack_status |= v7m_push(env, env->regs[4], false);
+                     /* Marked as reserved in docs */
+-                    stack_status |= v7m_push(env, 0xDEADBEEF);
++                    stack_status |= v7m_push(env, 0xDEADBEEF, false);
+                     /* Push integrity signature */
+                     uint32_t integrity = INTEGRITY_SIGN;
+                     /* Set SFTC bit */
+                     integrity |= (*lr & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
+-                    stack_status |= v7m_push(env, integrity);
++                    stack_status |= v7m_push(env, integrity, false);
+
+                     /* On transition between security states, let's clear registers (RWBND) */
+                     for(int i = 0; i <= 12; ++i) {
+@@ -1967,6 +2047,10 @@
+        handle it. We'll return to this function with exception_index set
+        to EXCP_IRQ when exception actually gets processed. */
+     switch(env->exception_index) {
++        case EXCP_STKOF:
++            env->v7m.fault_status[env->secure] |= USAGE_FAULT_STKOF;
++            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
++            return;
+         case EXCP_UNALIGNED:
+             env->v7m.fault_status[env->secure] |= USAGE_FAULT_UNALIGNED;
+             v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, env->secure));
+@@ -2056,10 +2140,31 @@
+     }
+
+     /* v7-M and v8-M share FP stack FP context active fields */
+-    if(!exception_return_tailchain && (env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK)) {
++    bool extended_frame = !exception_return_tailchain && (env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK);
++    if(extended_frame) {
+         lr ^= ARM_EXC_RETURN_NFPCA_MASK;
+     }
+
++    /* Stack() uses the interrupted context, before the new exception changes the mode. */
++    bool interrupted_is_user = in_user_mode(env);
++    const uint32_t integer_frame_size = 8 * sizeof(uint32_t);
++    uint32_t fp_frame_size = extended_frame ? fp_get_reservation_size(env) : 0;
++    uint32_t fp_frame_address = (env->regs[13] & ~4u) - fp_frame_size;
++    bool lazy_fp_stacking = extended_frame && (fpccr_read(env, env->secure) & ARM_FPCCR_LSPEN_MASK);
++    bool eager_fp_access_denied = extended_frame && !lazy_fp_stacking && !env->v7m.has_trustzone &&
++                                  arm_feature(env, ARM_FEATURE_V8) && !v7m_fp_cpacr_allows_access(env, env->secure, interrupted_is_user);
++    uint32_t fp_owner_flags = lazy_fp_stacking ? fpccr_owner_flags(env) : 0;
++    bool stack_overflow = false;
++    uint32_t stack_limit = 0;
++    if(!exception_return_tailchain && arm_feature(env, ARM_FEATURE_V8) && arm_feature(env, ARM_FEATURE_THUMB2) &&
++       !env->v7m.has_trustzone && !v8m_nonsecure_stack_limit_ignored(env)) {
++        stack_limit = v8m_nonsecure_stack_limit(env);
++        stack_overflow = fp_frame_address - integer_frame_size < stack_limit;
++        if(lazy_fp_stacking && fp_frame_address < stack_limit) {
++            fp_owner_flags |= FIELD_MASK(V7M_FPCCR, SPLIMVIOL);
++        }
++    }
++
+     env->v7m.exception = tlib_nvic_acknowledge_irq();
+     acknowledged_exception = env->v7m.exception;
+     active_exception = acknowledged_exception;
+@@ -2094,7 +2199,15 @@
+     env->v7m.exception_phase = V7M_EXCEPTION_PHASE_STACKING;
+     env->v7m.exception_phase_fault = 0;
+
+-    if(!exception_return_tailchain) {
++    if(stack_overflow) {
++        /* Arm permits abandoning all writes in a faulting frame. */
++        if(lazy_fp_stacking) {
++            fpccr_update(env, fp_frame_address, acknowledged_exception, fp_owner_flags);
++        }
++        env->regs[13] = stack_limit;
++        env->v7m.fault_status[M_REG_NS] |= USAGE_FAULT_STKOF;
++        env->v7m.exception_phase_fault = ARMV7M_EXCP_USAGE;
++    } else if(!exception_return_tailchain) {
+         /* Align stack pointer.  */
+         /* ??? Should do this if Configuration Control Register
+            STACKALIGN bit is set or extended frame is being pushed.  */
+@@ -2105,13 +2218,18 @@
+         xpsr |= env->v7m.control[M_REG_COMMON] & ARM_CONTROL_SFPA_MASK ? RETPSR_SFPA : 0;
+
+         /* Push extended frame  */
+-        if(env->v7m.control[M_REG_COMMON] & ARM_CONTROL_FPCA_MASK) {
++        if(extended_frame) {
+             env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_FPCA_MASK;
+             env->v7m.control[M_REG_COMMON] &= ~ARM_CONTROL_SFPA_MASK;
+-            if(fpccr_read(env, env->secure) & ARM_FPCCR_LSPEN_MASK) {
++            if(lazy_fp_stacking) {
+                 /* Set lazy FP state preservation  */
+-                env->regs[13] -= fp_get_reservation_size(env);
+-                fpccr_update(env, env->regs[13], acknowledged_exception);
++                env->regs[13] = fp_frame_address;
++                fpccr_update(env, fp_frame_address, acknowledged_exception, fp_owner_flags);
++            } else if(eager_fp_access_denied) {
++                /* PushStack() reserves the FP area even if CheckCPEnabled()
++                 * prevents the FP accesses. Store the integer frame before
++                 * reporting NOCP. */
++                env->regs[13] = fp_frame_address;
+             } else {
+                 if(~env->vfp.xregs[ARM_VFP_FPEXC] & ARM_VFP_FPEXC_FPUEN_MASK) {
+                     /* FPU is disabled, revert SP and raise Usage Fault  */
+@@ -2128,41 +2246,45 @@
+                 if(arm_feature(env, ARM_FEATURE_V8)) {
+                     if(push_callee_frame) {
+                         for(int i = 15; i >= 8; --i) {
+-                            v7m_push(env, env->vfp.regs[i] >> 32);
+-                            v7m_push(env, env->vfp.regs[i]);
++                            v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user);
++                            v7m_push(env, env->vfp.regs[i], interrupted_is_user);
+                         }
+                     }
+                 }
+
+                 if(arm_feature(env, ARM_FEATURE_MVE)) {
+-                    v7m_push(env, env->v7m.vpr);
++                    v7m_push(env, env->v7m.vpr, interrupted_is_user);
+                 } else {
+                     /* Write UNKNOWN if MVE is not implemented */
+-                    v7m_push(env, 0xBADCAFEE);
++                    v7m_push(env, 0xBADCAFEE, interrupted_is_user);
+                 }
+
+                 uint32_t fpscr = vfp_get_fpscr(env);
+-                v7m_push(env, fpscr);
++                v7m_push(env, fpscr, interrupted_is_user);
+
+                 for(int i = 7; i >= 0; i--) {
+                     /* We need to swap low and high register parts, to pop them correctly on state restore.
+                      * The state can be restored on excp exit, or by specific load instructions */
+-                    v7m_push(env, env->vfp.regs[i] >> 32);
+-                    v7m_push(env, env->vfp.regs[i]);
++                    v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user);
++                    v7m_push(env, env->vfp.regs[i], interrupted_is_user);
+                 }
+
+                 invalidate_vfp_regs(env, push_callee_frame, push_callee_frame);
+             }
+         }
+         /* Switch to the handler mode.  */
+-        stack_status |= v7m_push(env, xpsr);
+-        stack_status |= v7m_push(env, env->regs[15]);
+-        stack_status |= v7m_push(env, env->regs[14]);
+-        stack_status |= v7m_push(env, env->regs[12]);
+-        stack_status |= v7m_push(env, env->regs[3]);
+-        stack_status |= v7m_push(env, env->regs[2]);
+-        stack_status |= v7m_push(env, env->regs[1]);
+-        stack_status |= v7m_push(env, env->regs[0]);
++        stack_status |= v7m_push(env, xpsr, interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[15], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[14], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[12], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[3], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[2], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[1], interrupted_is_user);
++        stack_status |= v7m_push(env, env->regs[0], interrupted_is_user);
++        if(eager_fp_access_denied && env->v7m.exception_phase_fault == 0) {
++            env->v7m.fault_status[M_REG_NS] |= USAGE_FAULT_NOCP;
++            env->v7m.exception_phase_fault = ARMV7M_EXCP_USAGE;
++        }
+     }
+
+     int stacking_fault = env->v7m.exception_phase_fault;
+@@ -2233,6 +2355,7 @@
+         env->v7m.exception_phase_fault = 0;
+
+         if(vector_fault == 0) {
++            v7m_clear_exclusive_monitor(env);
+             env->regs[15] = addr & 0xfffffffe;
+             env->thumb = addr & 1;
+             if(lockup_after_exception_taken) {
+@@ -3827,33 +3950,30 @@
+
+     switch(reg) {
+         case 0: /* APSR */
+-            return xpsr_read(env) & 0xf8000000;
+-        case 1: /* IAPSR */
+-            return xpsr_read(env) & 0xf80001ff;
+         case 2: /* EAPSR */
+-            return xpsr_read(env) & 0xff00fc00;
++            return xpsr_read(env) & CPSR_USER;
++        case 1: /* IAPSR */
+         case 3: /* xPSR */
+-            return xpsr_read(env) & 0xff00fdff;
++            return (xpsr_read(env) & CPSR_USER) | (in_privileged_mode(env) ? env->v7m.exception : 0);
+         case 5: /* IPSR */
+-            return xpsr_read(env) & 0x000001ff;
+-        case 6: /* EPSR */
+-            return xpsr_read(env) & 0x0700fc00;
+         case 7: /* IEPSR */
+-            return xpsr_read(env) & 0x0700edff;
+-        case 8: /* MSP */
+-            return get_msp(env);
++            return in_privileged_mode(env) ? env->v7m.exception : 0;
++        case 6: /* EPSR */
++            return 0;
++        case 8: /* MSP */
++            return in_privileged_mode(env) ? get_msp(env) : 0;
+         case NON_SECURE_REG(8): /* MSP_NS */
+-            return env->v7m.other_ss_msp;
++            return in_privileged_mode(env) ? env->v7m.other_ss_msp : 0;
+         case 9: /* PSP */
+             return in_privileged_mode(env) ? get_psp(env) : 0;
+         case NON_SECURE_REG(9): /* PSP_NS */
+             return in_privileged_mode(env) ? env->v7m.other_ss_psp : 0;
+         case NON_SECURE_REG(10):
+         case 10: /* MSPLIM - armv8-m specific */
+-            return in_privileged_mode(env) ? env->v7m.msplim[is_secure] : 0;
++            return in_privileged_mode(env) ? env->v7m.msplim[is_secure] & V8M_STACK_LIMIT_MASK : 0;
+         case NON_SECURE_REG(11):
+         case 11: /* PSPLIM - armv8-m specific */
+-            return in_privileged_mode(env) ? env->v7m.psplim[is_secure] : 0;
++            return in_privileged_mode(env) ? env->v7m.psplim[is_secure] & V8M_STACK_LIMIT_MASK : 0;
+         case NON_SECURE_REG(16):
+         case 16: /* PRIMASK */
+             return in_privileged_mode(env) ? ((env->v7m.primask[is_secure] & 1) != 0) : 0;
+@@ -3880,6 +4000,8 @@
+ void HELPER(v7m_msr)(CPUState *env, uint32_t reg, uint32_t val)
+ {
+     bool is_secure = env->secure;
++    uint32_t fields = (reg >> 10) & 3;
++    reg &= 0xff;
+     if(IS_REG_NS(reg)) {
+         if(!env->secure) {
+             //  Access to a register ending in _NS in Non-secure state is RAZ/WI
+@@ -3890,46 +4012,17 @@
+
+     switch(reg) {
+         case 0: /* APSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0xf8000000);
+-            break;
+         case 1: /* IAPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0xf8000000);
+-            break;
+         case 2: /* EAPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0xfe00fc00);
++        case 3: { /* xPSR */
++            uint32_t apsr_mask = (fields & 2) ? CPSR_NZCV | CPSR_Q : 0;
++            apsr_mask |= (fields & 1) ? CPSR_GE : 0;
++            xpsr_write(env, val, apsr_mask);
+             break;
+-        case 3: /* xPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0xfe00fc00);
+-            break;
++        }
+         case 5: /* IPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            /* IPSR bits are readonly.  */
+-            break;
+         case 6: /* EPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0x0600fc00);
+-            break;
+         case 7: /* IEPSR */
+-            if(!in_privileged_mode(env)) {
+-                return;
+-            }
+-            xpsr_write(env, val, 0x0600fc00);
+             break;
+         case 8: /* MSP */
+             //  bits [1:0] of SP are WI or SBZP
+@@ -3942,24 +4035,32 @@
+             break;
+         case NON_SECURE_REG(8): /* MSP_NS */
+             //  bits [1:0] of SP are WI or SBZP
+-            env->v7m.other_ss_msp = val & 0xFFFFFFFC;
++            if(in_privileged_mode(env)) {
++                env->v7m.other_ss_msp = val & 0xFFFFFFFC;
++            }
+             break;
+         case 9: /* PSP */
+-            //  bits [1:0] of SP are WI or SBZP
+-            val &= 0xFFFFFFFC;
+-            set_psp(env, val);
++            if(in_privileged_mode(env)) {
++                set_psp(env, val & 0xFFFFFFFC);
++            }
+             break;
+         case NON_SECURE_REG(9): /* PSP_NS */
+             //  bits [1:0] of SP are WI or SBZP
+-            env->v7m.other_ss_psp = val & 0xFFFFFFFC;
++            if(in_privileged_mode(env)) {
++                env->v7m.other_ss_psp = val & 0xFFFFFFFC;
++            }
+             break;
+         case NON_SECURE_REG(10):
+         case 10: /* MSPLIM - armv8-m specific */
+-            env->v7m.msplim[is_secure] = val;
++            if(in_privileged_mode(env)) {
++                env->v7m.msplim[is_secure] = val & V8M_STACK_LIMIT_MASK;
++            }
+             break;
+         case NON_SECURE_REG(11):
+         case 11: /* PSPLIM - armv8-m specific */
+-            env->v7m.psplim[is_secure] = val;
++            if(in_privileged_mode(env)) {
++                env->v7m.psplim[is_secure] = val & V8M_STACK_LIMIT_MASK;
++            }
+             break;
+         case NON_SECURE_REG(16):
+         case 16: /* PRIMASK */
+@@ -3977,14 +4078,15 @@
+             if(!in_privileged_mode(env)) {
+                 return;
+             }
+-            env->v7m.basepri[is_secure] = val & 0xff;
+-            tlib_nvic_write_basepri(val & 0xff, is_secure);
++            val = implemented_basepri(env, val);
++            env->v7m.basepri[is_secure] = val;
++            tlib_nvic_write_basepri(val, is_secure);
+             break;
+         case 18: /* BASEPRI_MAX */
+             if(!in_privileged_mode(env)) {
+                 return;
+             }
+-            val &= 0xff;
++            val = implemented_basepri(env, val);
+             if(val != 0 && (val < env->v7m.basepri[is_secure] || env->v7m.basepri[is_secure] == 0)) {
+                 env->v7m.basepri[is_secure] = val;
+                 tlib_nvic_write_basepri(val, is_secure);
+@@ -3995,7 +4097,13 @@
+             if(!in_privileged_mode(env)) {
+                 return;
+             }
+-            env->v7m.faultmask[is_secure] = val & 1;
++            val &= 1;
++            /* Without the Security Extension, the requested and effective
++             * execution priorities become negative under the same conditions. */
++            if(val && !env->v7m.has_trustzone && is_requested_exception_priority_negative(env, is_secure)) {
++                break;
++            }
++            env->v7m.faultmask[is_secure] = val;
+             tlib_nvic_find_pending_irq();
+             break;
+         case NON_SECURE_REG(20):
+@@ -5186,7 +5294,7 @@
+     if((env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_LSPEN_MASK) > 0) {
+         /* If Lazy preservation is enabled, just update the FPCCR and FPCAR
+          * Low three bits are RES0 */
+-        fpccr_update(env, address, 0);
++        fpccr_update(env, address, 0, fpccr_owner_flags(env));
+     } else {
+         if(!is_aligned(address, 8)) {
+             env->exception_index = EXCP_UNALIGNED;
+--- a/arch/arm/helper.h
++++ b/arch/arm/helper.h
+@@ -78,6 +78,8 @@
+ #ifdef TARGET_PROTO_ARM_M
+ DEF_HELPER_3(v7m_msr, void, env, i32, i32)
+ DEF_HELPER_2(v7m_mrs, i32, env, i32)
++DEF_HELPER_2(v8m_check_stack_pointer, void, env, i32)
++DEF_HELPER_1(v7m_raise_unaligned, void, env)
+
+ DEF_HELPER_1(fp_lsp_no_context, void, env)
+ DEF_HELPER_1(fp_lsp, void, env)
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -153,7 +153,26 @@
+     TCGv tmp = tcg_temp_local_new_i32();
+     load_reg_var(s, tmp, reg);
+     return tmp;
++}
++
++#ifdef TARGET_PROTO_ARM_M
++static bool v8m_stack_limit_check_enabled(CPUState *env)
++{
++    return ENABLE_ARCH_8 && arm_feature(env, ARM_FEATURE_THUMB2) && !env->v7m.has_trustzone;
++}
++
++static void gen_v8m_check_stack_offset(TCGv sp, int32_t offset)
++{
++    if(offset == 0) {
++        gen_helper_v8m_check_stack_pointer(cpu_env, sp);
++        return;
++    }
++    TCGv new_sp = tcg_temp_new_i32();
++    tcg_gen_addi_i32(new_sp, sp, offset);
++    gen_helper_v8m_check_stack_pointer(cpu_env, new_sp);
++    tcg_temp_free_i32(new_sp);
+ }
++#endif
+
+ /* Set a CPU register.  The source must be a temporary and will be
+    marked as dead.  */
+@@ -4258,6 +4277,8 @@
+                 } else {
+                     /* load/store multiple */
+                     int w = insn & (1 << 21);
++                    bool decrement = (insn & (1 << 24)) != 0;
++                    int32_t bytes = (insn & 0xff) << 2;
+                     if(precision == DOUBLE_PRECISION) {
+                         n = (insn >> 1) & 0x7f;
+                     } else {
+@@ -4286,9 +4307,14 @@
+                     } else {
+                         addr = load_reg(s, rn);
+                     }
+-                    if(insn & (1 << 24)) { /* pre-decrement */
+-                        tcg_gen_addi_i32(addr, addr, -((insn & 0xff) << 2));
++                    if(decrement) {
++                        tcg_gen_addi_i32(addr, addr, -bytes);
++                    }
++#ifdef TARGET_PROTO_ARM_M
++                    if(w && rn == SP_32 && v8m_stack_limit_check_enabled(env)) {
++                        gen_v8m_check_stack_offset(addr, decrement ? 0 : bytes);
+                     }
++#endif
+
+                     if(precision == DOUBLE_PRECISION) {
+                         offset = 8;
+@@ -4307,7 +4333,7 @@
+                     }
+                     if(w) {
+                         /* writeback */
+-                        if(insn & (1 << 24)) {
++                        if(decrement) {
+                             offset = -offset * n;
+                         } else if(precision == DOUBLE_PRECISION && (insn & 1)) {
+                             offset = 4;
+@@ -7829,7 +7855,24 @@
+     gen_helper_logicq_cc(tmp, val);
+     gen_logic_CC(tmp);
+     tcg_temp_free_i32(tmp);
++}
++
++#ifdef TARGET_PROTO_ARM_M
++static void gen_v7m_check_exclusive_alignment(TCGv address, unsigned int size_shift)
++{
++    if(size_shift == 0) {
++        return;
++    }
++
++    int aligned = gen_new_label();
++    TCGv low_bits = tcg_temp_new_i32();
++    tcg_gen_andi_i32(low_bits, address, (1u << size_shift) - 1);
++    tcg_gen_brcondi_i32(TCG_COND_EQ, low_bits, 0, aligned);
++    tcg_temp_free_i32(low_bits);
++    gen_helper_v7m_raise_unaligned(cpu_env);
++    gen_set_label(aligned);
+ }
++#endif
+
+ /* Load/Store exclusive instructions are implemented by remembering
+    the value/address loaded, and seeing if these are the same
+@@ -7844,6 +7887,9 @@
+ {
+     TCGv tmp = 0;
+
++#ifdef TARGET_PROTO_ARM_M
++    gen_v7m_check_exclusive_alignment(addr, size);
++#endif
+     gen_helper_acquire_global_memory_lock(cpu_env);
+
+     switch(size) {
+@@ -7901,6 +7947,10 @@
+     fail_label = gen_new_label();
+     done_label = gen_new_label();
+
++#ifdef TARGET_PROTO_ARM_M
++    /* ExclusiveMonitorsPass() checks alignment even with no reservation. */
++    gen_v7m_check_exclusive_alignment(addr, size);
++#endif
+     gen_helper_acquire_global_memory_lock(cpu_env);
+
+     TCGv_i32 has_reservation = tcg_temp_new_i32();
+@@ -9425,10 +9475,24 @@
+    to the high bit of T1.
+    Returns zero if the opcode is valid.  */
+
+-static int gen_thumb2_data_op(DisasContext *s, int op, int conds, uint32_t shifter_out, TCGv t0, TCGv t1)
++static int gen_thumb2_data_op(DisasContext *s, int op, int conds, uint32_t shifter_out, TCGv t0, TCGv t1, bool check_sp)
+ {
+     int logic_cc;
+
++#ifdef TARGET_PROTO_ARM_M
++    check_sp = check_sp && (op == 8 || op == 13);
++    if(check_sp && conds) {
++        /* Check before committing the arithmetic flags. */
++        TCGv new_sp = tcg_temp_new_i32();
++        if(op == 8) {
++            tcg_gen_add_i32(new_sp, t0, t1);
++        } else {
++            tcg_gen_sub_i32(new_sp, t0, t1);
++        }
++        gen_helper_v8m_check_stack_pointer(cpu_env, new_sp);
++        tcg_temp_free_i32(new_sp);
++    }
++#endif
+     logic_cc = 0;
+     switch(op) {
+         case 0: /* and */
+@@ -9494,7 +9558,12 @@
+         if(shifter_out) {
+             gen_set_CF_bit31(t1);
+         }
++    }
++#ifdef TARGET_PROTO_ARM_M
++    if(check_sp && !conds) {
++        gen_helper_v8m_check_stack_pointer(cpu_env, t0);
+     }
++#endif
+     return 0;
+ }
+
+@@ -12671,6 +12740,10 @@
+     rs = (insn >> 12) & 0xf;
+     rd = (insn >> 8) & 0xf;
+     rm = insn & 0xf;
++    bool check_sp = false;
++#ifdef TARGET_PROTO_ARM_M
++    check_sp = rn == SP_32 && rd == SP_32 && v8m_stack_limit_check_enabled(env);
++#endif
+     switch((insn >> 25) & 0xf) {
+         case 0:
+         case 1:
+@@ -12709,6 +12782,11 @@
+                         tcg_gen_addi_i32(addr, addr, offset);
+                         offset = 0;
+                     }
++#ifdef TARGET_PROTO_ARM_M
++                    if(rn == SP_32 && (insn & (1 << 21)) && v8m_stack_limit_check_enabled(env)) {
++                        gen_v8m_check_stack_offset(addr, offset);
++                    }
++#endif
+                     if(insn & (1 << 20)) {
+                         /* ldrd */
+                         tmp = gen_ld32(addr, context_to_mmu_index(s));
+@@ -12939,6 +13017,11 @@
+                     int i, loaded_base = 0;
+                     TCGv loaded_var;
+                     /* Load/store multiple.  */
++                    bool writeback = (insn & (1 << 21)) != 0;
++                    bool decrement = (insn & (1 << 24)) != 0;
++                    if(writeback && (insn & (1 << rn))) {
++                        goto illegal_op;
++                    }
+                     addr = load_reg(s, rn);
+                     offset = 0;
+                     for(i = 0; i < 16; i++) {
+@@ -12946,9 +13029,14 @@
+                             offset += 4;
+                         }
+                     }
+-                    if(insn & (1 << 24)) {
++                    if(decrement) {
+                         tcg_gen_addi_i32(addr, addr, -offset);
+                     }
++#ifdef TARGET_PROTO_ARM_M
++                    if(writeback && rn == SP_32 && v8m_stack_limit_check_enabled(env)) {
++                        gen_v8m_check_stack_offset(addr, decrement ? 0 : offset);
++                    }
++#endif
+
+                     TCGV_UNUSED(loaded_var);
+                     for(i = 0; i < 16; i++) {
+@@ -12977,15 +13065,11 @@
+                     if(loaded_base) {
+                         store_reg(s, rn, loaded_var);
+                     }
+-                    if(insn & (1 << 21)) {
++                    if(writeback) {
+                         /* Base register writeback.  */
+-                        if(insn & (1 << 24)) {
++                        if(decrement) {
+                             tcg_gen_addi_i32(addr, addr, -offset);
+                         }
+-                        /* Fault if writeback register is in register list.  */
+-                        if(insn & (1 << rn)) {
+-                            goto illegal_op;
+-                        }
+                         store_reg(s, rn, addr);
+                     } else {
+                         tcg_temp_free_i32(addr);
+@@ -13014,6 +13098,11 @@
+                         //  MOV, MOVS
+                         tcg_temp_free_i32(tmp);
+
++#ifdef TARGET_PROTO_ARM_M
++                        if(rd == SP_32 && !conds && shiftop == 0 && shift == 0 && rm != SP_32 && v8m_stack_limit_check_enabled(env)) {
++                            gen_helper_v8m_check_stack_pointer(cpu_env, tmp2);
++                        }
++#endif
+                         if(logic_cc) {
+                             gen_logic_CC(tmp2);
+                         }
+@@ -13021,7 +13110,7 @@
+                         store_reg(s, rd, tmp2);
+                     } else {
+                         //  ORR, ORRS
+-                        if(gen_thumb2_data_op(s, 2, conds, 0, tmp, tmp2)) {
++                        if(gen_thumb2_data_op(s, 2, conds, 0, tmp, tmp2, false)) {
+                             goto illegal_op;
+                         }
+
+@@ -13232,7 +13321,7 @@
+                     tmp2 = load_reg(s, rm);
+
+                     gen_arm_shift_im(tmp2, shiftop, shift, logic_cc);
+-                    if(gen_thumb2_data_op(s, op, conds, 0, tmp, tmp2)) {
++                    if(gen_thumb2_data_op(s, op, conds, 0, tmp, tmp2, check_sp)) {
+                         goto illegal_op;
+                     }
+                     tcg_temp_free_i32(tmp2);
+@@ -15198,7 +15287,8 @@
+                             case 0: /* msr cpsr.  */
+ #ifdef TARGET_PROTO_ARM_M
+                                 tmp = load_reg(s, rn);
+-                                addr = tcg_const_i32(insn & 0xff);
++                                /* Keep the APSR field selector alongside SYSm. */
++                                addr = tcg_const_i32(insn & 0xcff);
+                                 gen_helper_v7m_msr(cpu_env, addr, tmp);
+                                 tcg_temp_free_i32(addr);
+                                 tcg_temp_free_i32(tmp);
+@@ -15435,7 +15525,12 @@
+                                 } else {
+                                     tcg_gen_addi_i32(tmp, tmp, imm);
+                                 }
++                            }
++#ifdef TARGET_PROTO_ARM_M
++                            if(check_sp) {
++                                gen_helper_v8m_check_stack_pointer(cpu_env, tmp);
+                             }
++#endif
+                         }
+                         store_reg(s, rd, tmp);
+                     }
+@@ -15476,7 +15571,7 @@
+                         tmp = load_reg(s, rn);
+                     }
+                     op = (insn >> 21) & 0xf;
+-                    if(gen_thumb2_data_op(s, op, (insn & (1 << 20)) != 0, shifter_out, tmp, tmp2)) {
++                    if(gen_thumb2_data_op(s, op, (insn & (1 << 20)) != 0, shifter_out, tmp, tmp2, check_sp)) {
+                         goto illegal_op;
+                     }
+                     tcg_temp_free_i32(tmp2);
+@@ -15500,8 +15595,9 @@
+                 break;
+             }
+             op = ((insn >> 21) & 3) | ((insn >> 22) & 4);
++            bool load = (insn & (1 << 20)) != 0;
+             if(rs == 15) {
+-                if(!(insn & (1 << 20))) {
++                if(!load) {
+                     goto illegal_op;
+                 }
+                 if(op != 2) {
+@@ -15597,7 +15693,13 @@
+                     }
+                 }
+             }
+-            if(insn & (1 << 20)) {
++#ifdef TARGET_PROTO_ARM_M
++            bool valid_transfer = op <= 2 || (load && (op == 4 || op == 5));
++            if(writeback && rn == SP_32 && valid_transfer && v8m_stack_limit_check_enabled(env)) {
++                gen_v8m_check_stack_offset(addr, postinc ? imm : 0);
++            }
++#endif
++            if(load) {
+                 /* Load.  */
+                 switch(op) {
+                     case 0:
+@@ -15799,6 +15901,11 @@
+                         tmp2 = load_reg(s, rm);
+                         tcg_gen_add_i32(tmp, tmp, tmp2);
+                         tcg_temp_free_i32(tmp2);
++#ifdef TARGET_PROTO_ARM_M
++                        if(rd == SP_32 && v8m_stack_limit_check_enabled(env)) {
++                            gen_helper_v8m_check_stack_pointer(cpu_env, tmp);
++                        }
++#endif
+                         store_reg(s, rd, tmp);
+                         break;
+                     case 1: /* cmp */
+@@ -15810,6 +15917,11 @@
+                         break;
+                     case 2: /* mov/cpy */
+                         tmp = load_reg(s, rm);
++#ifdef TARGET_PROTO_ARM_M
++                        if(rd == SP_32 && v8m_stack_limit_check_enabled(env)) {
++                            gen_helper_v8m_check_stack_pointer(cpu_env, tmp);
++                        }
++#endif
+                         store_reg(s, rd, tmp);
+                         break;
+                     case 3: /* branch [and link] exchange thumb register */
+@@ -16164,6 +16276,11 @@
+                         val = -(int32_t)val;
+                     }
+                     tcg_gen_addi_i32(tmp, tmp, val);
++#ifdef TARGET_PROTO_ARM_M
++                    if(v8m_stack_limit_check_enabled(env)) {
++                        gen_helper_v8m_check_stack_pointer(cpu_env, tmp);
++                    }
++#endif
+                     store_reg(s, 13, tmp);
+                     break;
+
+@@ -16204,6 +16321,11 @@
+                             offset += 4;
+                         }
+                     }
++#ifdef TARGET_PROTO_ARM_M
++                    if(v8m_stack_limit_check_enabled(env)) {
++                        gen_v8m_check_stack_offset(addr, (insn & (1 << 11)) ? offset : -offset);
++                    }
++#endif
+                     if((insn & (1 << 11)) == 0) {
+                         tcg_gen_addi_i32(addr, addr, -offset);
+                     }
+@@ -16430,17 +16552,20 @@
+                 break;
+             }
+             /* unconditional branch */
++#ifndef TARGET_PROTO_ARM_M
++            /* On Cortex-M the WFI hook drives the NVIC sleep outputs. */
+             if(insn == 0xe7fe) {
+                 tlib_printf(LOG_LEVEL_NOISY, "Loop to itself detected");
+                 gen_helper_wfi();
+                 s->base.is_jmp = DISAS_JUMP;
+                 LOCK_TB(s->base.tb);
+-            } else {
+-                val = (uint32_t)s->base.pc;
+-                offset = ((int32_t)insn << 21) >> 21;
+-                val += (offset << 1) + 2;
+-                gen_jmp(s, val, STACK_FRAME_NO_CHANGE);
++                break;
+             }
++#endif
++            val = (uint32_t)s->base.pc;
++            offset = ((int32_t)insn << 21) >> 21;
++            val += (offset << 1) + 2;
++            gen_jmp(s, val, STACK_FRAME_NO_CHANGE);
+             break;
+         case 15:
+             if(disas_thumb2_insn(env, s, ((uint32_t)insn << 16) | insn_hw2)) {
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -283,6 +283,17 @@
+ int process_interrupt(int interrupt_request, CPUState *env);
+ void cpu_exec_prologue(CPUState *env);
+ void cpu_exec_epilogue(CPUState *env);
++
++#ifdef TARGET_PROTO_ARM_M
++static inline int cpu_exec_finish_interrupt(CPUState *env)
++{
++    env->exception_index = EXCP_INTERRUPT;
++    env->current_tb = NULL;
++    unlock_dangling_locks(env);
++    cpu_exec_epilogue(env);
++    return EXCP_INTERRUPT;
++}
++#endif
+ 
+ #ifndef __llvm__
+ //  it looks like cpu_exec is aware of possible problems and restores `env`, so the warning is not necessary
+@@ -407,8 +418,13 @@
+                     env->exit_request = 1;
+                 }
+                 if(unlikely(env->exit_request)) {
++#ifdef TARGET_PROTO_ARM_M
++                    /* Already at the main-loop boundary; no stack frames to unwind. */
++                    return cpu_exec_finish_interrupt(env);
++#else
+                     env->exception_index = EXCP_INTERRUPT;
+                     cpu_loop_exit_without_hook(env);
++#endif
+                 }
+                 if(unlikely(env->tb_restart_request)) {
+                     env->tb_restart_request = 0;
+@@ -459,9 +475,13 @@
+                         tb = (TranslationBlock *)(uintptr_t)(next_tb & ~3);
+                         /* Restore PC.  */
+                         cpu_pc_from_tb(env, tb);
++#ifdef TARGET_PROTO_ARM_M
++                        return cpu_exec_finish_interrupt(env);
++#else
+                         next_tb = 0;
+                         env->exception_index = EXCP_INTERRUPT;
+                         cpu_loop_exit_without_hook(env);
++#endif
+                     }
+                 }
+                 env->current_tb = NULL;

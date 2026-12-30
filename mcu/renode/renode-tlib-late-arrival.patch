@@ -1,0 +1,34 @@
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -2133,6 +2133,15 @@
+     tlib_assert(env->v7m.exception != 0);
+     *secure_target = v7m_exception_targets_secure(env, &env->v7m.exception);
+ }
++
++static uint32_t (*v7m_late_arrival_callback)(int32_t);
++
++void tlib_set_late_arrival_callback(void *callback)
++{
++    v7m_late_arrival_callback = callback;
++}
++
++EXC_VOID_1(tlib_set_late_arrival_callback, void *, callback)
+ 
+ static V7MSynchronousFaultResult v7m_resolve_stacking_fault(CPUState *env, int stacking_fault, int acknowledged_exception,
+                                                             int *active_exception, bool *secure_target)
+@@ -2513,6 +2522,15 @@
+              * faults ignored before entering Lockup at its priority. */
+             lockup_after_exception_taken = true;
+         }
++    } else if(!exception_return_tailchain && is_interrupt_pending(env, CPU_INTERRUPT_HARD) &&
++              v7m_late_arrival_callback && arm_feature(env, ARM_FEATURE_V8) && !env->v7m.has_trustzone) {
++        /* A higher group-priority exception can take over the completed
++         * frame before the vector fetch. The NVIC restores the original
++         * pending state and acknowledges the replacement atomically. */
++        int late_exception = v7m_late_arrival_callback(acknowledged_exception);
++        if(late_exception != 0) {
++            env->v7m.exception = active_exception = late_exception;
++        }
+     }
+ 
+     int exception_taken_stack_status = v7m_prepare_exception_taken(env, &lr, secure_target, exception_taken_tailchain, active_exception);

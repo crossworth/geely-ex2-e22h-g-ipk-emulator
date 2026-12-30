@@ -1,0 +1,24 @@
+/work/
+__pycache__/
+.DS_Store
+/:memory:.ses
+
+# Local firmware images and writable emulator profiles
+UserData.BIN
+bootloaderenv.bin
+ipk_pflash.bin
+ipk_dflash.bin
+ipk_hcu_nvr.bin
+pflash.bin
+dflash.bin
+mcu-nvr-*.bin
+mcu-boot-bank
+mcu-sources.json
+profile.json
+*.qcow2
+
+# Console logs and UART captures
+*.log
+*.wav
+mcu-to-soc.bin
+soc-to-mcu.bin

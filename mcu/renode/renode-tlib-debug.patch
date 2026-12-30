@@ -1,0 +1,156 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -44,6 +44,13 @@ void tlib_set_nvic_priority_mask(uint32_t mask)
+ 
+ EXC_VOID_1(tlib_set_nvic_priority_mask, uint32_t, mask)
+ 
++void tlib_set_breakpoint_exception_callback(void *callback)
++{
++    v7m_set_breakpoint_exception_callback(callback);
++}
++
++EXC_VOID_1(tlib_set_breakpoint_exception_callback, void *, callback)
++
+ uint32_t tlib_configure_fpu_exception_reporting(void *callback)
+ {
+     return vfp_configure_exception_reporting(cpu, callback);
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -573,6 +573,7 @@ void cpsr_write(CPUState *env, uint32_t val, uint32_t mask);
+ 
+ #ifdef TARGET_PROTO_ARM_M
+ #define SUPPORTS_BUS_ACCESS_FAULTS
++void v7m_set_breakpoint_exception_callback(uint32_t (*callback)(void));
+ void vfp_trigger_exception();
+ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint32_t));
+ void vfp_publish_exception_outputs(CPUState *env);
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -1866,6 +1866,15 @@ void v7m_enter_reset_lockup(CPUState *env)
+     v7m_enter_lockup(env, true);
+ }
+ 
++/* Each Renode CPU has its own native library. Host callback addresses are
++ * kept outside serialized CPU state and supplied again by the CPU model. */
++static uint32_t (*v7m_breakpoint_exception_callback)(void);
++
++void v7m_set_breakpoint_exception_callback(uint32_t (*callback)(void))
++{
++    v7m_breakpoint_exception_callback = callback;
++}
++
+ static bool v7m_raise_synchronous_exception(CPUState *env, int exception)
+ {
+     /* Armv8-M ARM rule RGNVS and pseudocode operations ExceptionDetails and
+@@ -2085,10 +2094,23 @@ static void do_interrupt_v7m(CPUState *env)
+             env->v7m.fault_status[env->secure] |= MEM_FAULT_MMFARVALID | MEM_FAULT_DACCVIOL;
+             v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_MEM, env->secure));
+             return;
+-        case EXCP_BKPT:
+-            /* Banked DEBUG, but it's not exactly true, see below */
+-            v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_DEBUG, env->secure));
+-            return;
++        case EXCP_BKPT: {
++            if(!v7m_breakpoint_exception_callback) {
++                v7m_raise_synchronous_exception(env, v7m_exception_number_with_security(env, ARMV7M_EXCP_DEBUG, env->secure));
++                return;
++            }
++            uint32_t exception = v7m_breakpoint_exception_callback();
++            if(exception == 0) {
++                v7m_enter_lockup(env, false);
++                return;
++            }
++            /* The NVIC selected and pended DebugMonitor or HardFault.
++             * Enter through the normal stack/vector path while the PC and
++             * ITSTATE still describe the faulting instruction. */
++            tlib_assert(exception == ARMV7M_EXCP_DEBUG || exception == ARMV7M_EXCP_HARD);
++            env->exception_index = EXCP_IRQ;
++            break;
++        }
+         case EXCP_SECURE:
+             /* Secure Fault address and status bits should be set by respective routines. This only raises the fault to be handled
+              * in NVIC */
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -107,6 +107,9 @@ void translate_init(void)
+ #define DISAS_WFI 4
+ #define DISAS_SWI 5
+ #define DISAS_WFE 6
++#ifdef TARGET_PROTO_ARM_M
++#define DISAS_BKPT 7
++#endif
+ 
+ static inline void gen_set_pc(target_ulong value)
+ {
+@@ -15824,7 +15827,15 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s, uint16_t insn, uint
+     TCGv addr;
+     target_ulong current_pc = s->base.pc;
+ 
+-    if(s->condexec_mask) {
++    bool conditional = s->condexec_mask != 0;
++#ifdef TARGET_PROTO_ARM_M
++    /* Ordinary BKPT executes even in an IT block with a failed condition.
++     * Keep the existing handling of the 0xAB semihosting instruction. */
++    if((insn & 0xff00) == 0xbe00 && (insn & 0xff) != 0xab) {
++        conditional = false;
++    }
++#endif
++    if(conditional) {
+         cond = s->condexec_cond;
+         if((cond != 0x0e) && (cond != 0x0f)) { /* Skip conditional when condition is AL. */
+             s->condlabel = gen_new_label();
+@@ -16464,6 +16475,9 @@ static void disas_thumb_insn(CPUState *env, DisasContext *s, uint16_t insn, uint
+                         break;
+                     }
+                     gen_exception_insn(s, 2, EXCP_BKPT);
++#ifdef TARGET_PROTO_ARM_M
++                    s->base.is_jmp = DISAS_BKPT;
++#endif
+                     LOCK_TB(s->base.tb);
+                     break;
+ 
+@@ -16734,7 +16748,12 @@ int disas_insn(CPUState *env, DisasContext *dc)
+             }
+         }
+ #endif
+-        if(dc->condexec_mask) {
++        bool advance_itstate = dc->condexec_mask != 0;
++#ifdef TARGET_PROTO_ARM_M
++        /* Exception return restarts BKPT at its own PC and IT state. */
++        advance_itstate &= dc->base.is_jmp != DISAS_BKPT;
++#endif
++        if(advance_itstate) {
+             dc->condexec_cond = (dc->condexec_cond & 0xe) | ((dc->condexec_mask >> 4) & 1);
+             dc->condexec_mask = (dc->condexec_mask << 1) & 0x1f;
+             if(dc->condexec_mask == 0) {
+@@ -16897,6 +16916,9 @@ void gen_intermediate_code_epilogue(CPUState *env, DisasContextBase *base)
+         default:
+         case DISAS_JUMP:
+         case DISAS_UPDATE:
++#ifdef TARGET_PROTO_ARM_M
++        case DISAS_BKPT:
++#endif
+             /* indicate that the hash table must be used to find the next TB */
+ #ifdef TARGET_PROTO_ARM_M
+             gen_dwt_instruction_match(dc);
+diff --git a/cpu-exec.c b/cpu-exec.c
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -363,6 +363,13 @@ int cpu_exec(CPUState *env)
+             for(;;) {
+                 cpu_sync_instructions_count(env);
+ 
++#ifdef TARGET_PROTO_ARM_M
++                if(unlikely(env->exception_index == EXCP_BKPT)) {
++                    /* Route the synchronous guest breakpoint before the
++                     * external IRQ path can replace exception_index. */
++                    cpu_loop_exit_without_hook(env);
++                }
++#endif
+                 interrupt_request = env->interrupt_request;
+                 if(unlikely(interrupt_request)) {
+                     if(is_interrupt_pending(env, CPU_INTERRUPT_DEBUG)) {

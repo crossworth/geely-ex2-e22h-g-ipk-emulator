@@ -1,0 +1,473 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -197,6 +197,7 @@
+ /* Renode loads a separate native library for each CPU. These settings are
+  * owned by the DWT peripheral and restored by it with the host callback. */
+ static uint32_t (*dwt_instruction_match_callback)(uint32_t);
++static uint32_t (*dwt_instruction_trace_callback)(uint32_t, uint32_t);
+ 
+ enum DWTEventAction {
+     DWT_EVENT_PEND_MONITOR = 1u << 0,
+@@ -212,10 +213,20 @@
+ void tlib_set_dwt_instruction_match_callback(void *callback)
+ {
+     dwt_instruction_match_callback = callback;
+-    dwt_instruction_matching_enabled = callback != NULL && dwt_instruction_range_mask != 0;
++    dwt_instruction_matching_enabled =
++        (dwt_instruction_match_callback || dwt_instruction_trace_callback) && dwt_instruction_range_mask != 0;
+ }
+ 
+ EXC_VOID_1(tlib_set_dwt_instruction_match_callback, void *, callback)
++
++void tlib_set_dwt_instruction_trace_callback(void *callback)
++{
++    dwt_instruction_trace_callback = callback;
++    dwt_instruction_matching_enabled =
++        (dwt_instruction_match_callback || dwt_instruction_trace_callback) && dwt_instruction_range_mask != 0;
++}
++
++EXC_VOID_1(tlib_set_dwt_instruction_trace_callback, void *, callback)
+ 
+ void tlib_set_dwt_instruction_range(uint32_t index, uint32_t first, uint32_t last)
+ {
+@@ -230,7 +241,8 @@
+     } else {
+         dwt_instruction_range_mask &= ~bit;
+     }
+-    dwt_instruction_matching_enabled = dwt_instruction_match_callback != NULL && dwt_instruction_range_mask != 0;
++    dwt_instruction_matching_enabled =
++        (dwt_instruction_match_callback || dwt_instruction_trace_callback) && dwt_instruction_range_mask != 0;
+ }
+ 
+ EXC_VOID_3(tlib_set_dwt_instruction_range, uint32_t, index, uint32_t, first, uint32_t, last)
+@@ -307,7 +319,8 @@
+     /* Recheck the address if the active instruction reprogrammed the DWT. */
+     uint32_t matches = dwt_instruction_matches_at(pc);
+     if(matches != 0) {
+-        uint32_t action = dwt_instruction_match_callback(matches);
++        uint32_t action = dwt_instruction_trace_callback ? dwt_instruction_trace_callback(matches, pc)
++                                                         : dwt_instruction_match_callback(matches);
+         if(action & DWT_EVENT_HALT) {
+             env->v7m.dwt_halt_pending = true;
+             v7m_retire_dwt_halt(env, 0);
+@@ -320,7 +333,9 @@
+ }
+ 
+ static uint32_t (*dwt_data_access_callback)(uint32_t, uint32_t, uint32_t, uint32_t);
++static uint32_t (*dwt_data_trace_callback)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+ bool dwt_data_accesses_enabled;
++bool dwt_data_trace_enabled;
+ 
+ /* A Cortex-M instruction can transfer at most 32 doublewords. Keep the
+  * completed accesses until retirement or synchronous exception delivery. */
+@@ -331,60 +346,84 @@
+     uint32_t write;
+ } dwt_data_accesses[64];
+ static uint32_t dwt_data_access_count;
++static uint32_t dwt_data_instruction_pc;
+ 
+ void tlib_set_dwt_data_access_callback(void *callback)
+ {
+     dwt_data_access_callback = callback;
+-    dwt_data_accesses_enabled = callback != NULL;
++    dwt_data_accesses_enabled = dwt_data_access_callback || dwt_data_trace_callback;
+     dwt_data_access_count = 0;
+ }
+ 
+ EXC_VOID_1(tlib_set_dwt_data_access_callback, void *, callback)
+ 
++void tlib_set_dwt_data_trace_callback(void *callback)
++{
++    dwt_data_trace_callback = callback;
++    dwt_data_trace_enabled = dwt_data_trace_callback != NULL;
++    if(!dwt_data_trace_enabled) {
++        cpu->dwt_exception_return_pc = UINT32_MAX;
++    }
++    dwt_data_accesses_enabled = dwt_data_access_callback || dwt_data_trace_callback;
++    dwt_data_access_count = 0;
++}
++
++EXC_VOID_1(tlib_set_dwt_data_trace_callback, void *, callback)
++
+ void HELPER(dwt_discard_data_accesses)(void)
+ {
+     dwt_data_access_count = 0;
+ }
+ 
+-void HELPER(dwt_record_data_access)(uint32_t address, uint32_t value, uint32_t size, uint32_t write)
++void HELPER(dwt_record_data_access)(uint32_t address, uint32_t value, uint32_t size, uint32_t pc_and_write)
+ {
+     if(!dwt_data_accesses_enabled) {
+         return;
+     }
+     uint32_t index = dwt_data_access_count++;
+     tlib_assert(index < ARRAY_SIZE(dwt_data_accesses));
++    if(index == 0) {
++        dwt_data_instruction_pc = pc_and_write & ~1u;
++    }
+     dwt_data_accesses[index].address = address;
+     dwt_data_accesses[index].value = value;
+     dwt_data_accesses[index].size = size;
+-    dwt_data_accesses[index].write = write;
+-}
+-
+-static uint32_t dwt_report_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access)
++    dwt_data_accesses[index].write = pc_and_write & 1u;
++}
++
++static uint32_t dwt_report_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access,
++                                       uint32_t instruction_pc)
+ {
+     if(!dwt_data_accesses_enabled) {
+         return 0;
+     }
+ 
+-    uint32_t action = dwt_data_access_callback(address, size == 4 ? value : value & ((1u << (8 * size)) - 1u), size, access);
++    if(size < 4) {
++        value &= (1u << (8 * size)) - 1u;
++    }
++    uint32_t action = dwt_data_trace_callback ? dwt_data_trace_callback(address, value, size, access, instruction_pc)
++                                             : dwt_data_access_callback(address, value, size, access);
+     if(action & DWT_EVENT_HALT) {
+         env->v7m.dwt_halt_pending = true;
+     }
+     return action;
+ }
+ 
+-void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access)
+-{
+-    dwt_report_data_access(env, address, value, size, access);
++void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access,
++                               uint32_t instruction_pc)
++{
++    dwt_report_data_access(env, address, value, size, access, instruction_pc);
+ }
+ 
+ static uint32_t dwt_report_completed_data_accesses(CPUState *env)
+ {
+     uint32_t count = dwt_data_access_count;
++    uint32_t instruction_pc = dwt_data_instruction_pc;
+     dwt_data_access_count = 0;
+     uint32_t action = 0;
+     for(uint32_t index = 0; index < count; index++) {
+         action |= dwt_report_data_access(env, dwt_data_accesses[index].address, dwt_data_accesses[index].value,
+-                                        dwt_data_accesses[index].size, dwt_data_accesses[index].write);
++                                        dwt_data_accesses[index].size, dwt_data_accesses[index].write, instruction_pc);
+     }
+     return action;
+ }
+diff --git a/arch/arm/common.h b/arch/arm/common.h
+--- a/arch/arm/common.h
++++ b/arch/arm/common.h
+@@ -43,9 +43,11 @@
+     DisasContext *s = (DisasContext *)tcg->disas_context;
+     if(unlikely(dwt_data_accesses_enabled) && !s->dwt_suppress_data_access) {
+         TCGv_i32 size = tcg_const_i32(bytes);
+-        TCGv_i32 write = tcg_const_i32(store);
+-        gen_helper_dwt_record_data_access(address, value, size, write);
+-        tcg_temp_free_i32(write);
++        /* A Thumb instruction address has bit 0 clear. Reuse it for the
++         * write flag in the generated helper argument. */
++        TCGv_i32 pc_and_write = tcg_const_i32(s->dwt_instruction_pc | store);
++        gen_helper_dwt_record_data_access(address, value, size, pc_and_write);
++        tcg_temp_free_i32(pc_and_write);
+         tcg_temp_free_i32(size);
+         s->dwt_data_access = true;
+         tcg_request_block_interrupt_check();
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -529,6 +529,7 @@
+     TTable *cp_regs;
+ #ifdef TARGET_PROTO_ARM_M
+     uint32_t nvic_unimplemented_priority_bits;
++    uint32_t dwt_exception_return_pc;
+ #endif
+ } CPUState;
+ 
+@@ -590,7 +591,9 @@
+ extern bool dwt_instruction_matching_enabled;
+ uint32_t dwt_instruction_matches_at(uint32_t pc);
+ extern bool dwt_data_accesses_enabled;
+-void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access);
++extern bool dwt_data_trace_enabled;
++void v7m_report_dwt_data_access(CPUState *env, uint32_t address, uint32_t value, uint32_t size, uint32_t access,
++                               uint32_t instruction_pc);
+ void v7m_report_faulted_dwt_data_accesses(CPUState *env);
+ void v7m_retire_dwt_halt(CPUState *env, uintptr_t host_pc);
+ 
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -603,6 +603,7 @@
+     }
+     env->number_of_mpu_regions = number_of_mpu_regions;
+ #ifdef TARGET_PROTO_ARM_M
++    env->dwt_exception_return_pc = UINT32_MAX;
+     /* TakeReset() presets LR to an invalid exception return on Main Extension
+      * cores. The Thumb-2 feature alone also includes Baseline CPU models. */
+     switch(id) {
+@@ -1139,7 +1140,8 @@
+         if(stacking_exception & BANKED_SECURE_EXCP_BIT) {
+             access |= V7M_DWT_STACKING_EXCEPTION_SECURE;
+         }
+-        v7m_report_dwt_data_access(env, address, val, sizeof(val), access);
++        /* RSFSC uses the exception's stacked return address for entry. */
++        v7m_report_dwt_data_access(env, address, val, sizeof(val), access, env->regs[15]);
+     }
+     return fault;
+ }
+@@ -1152,7 +1154,7 @@
+     return val;
+ }
+ 
+-static uint32_t v7m_pop_exception_frame(CPUState *env, bool is_user)
++static uint32_t v7m_pop_exception_frame(CPUState *env, bool is_user, uint32_t instruction_pc)
+ {
+     uint32_t val = 0;
+     tlib_assert(env->v7m.exception_phase == V7M_EXCEPTION_PHASE_UNSTACKING);
+@@ -1163,16 +1165,16 @@
+         uint32_t address = env->regs[13];
+         int fault = v7m_load_helper(env, address, &val, ARM_M_AT_STACK, is_user, env->secure);
+         if(!fault && unlikely(dwt_data_accesses_enabled)) {
+-            v7m_report_dwt_data_access(env, address, val, sizeof(val), 0);
++            v7m_report_dwt_data_access(env, address, val, sizeof(val), 0, instruction_pc);
+         }
+     }
+     env->regs[13] += 4;
+     return val;
+ }
+ 
+-static void v7m_pop_core_register(CPUState *env, unsigned int reg, bool is_user)
+-{
+-    uint32_t value = v7m_pop_exception_frame(env, is_user);
++static void v7m_pop_core_register(CPUState *env, unsigned int reg, bool is_user, uint32_t instruction_pc)
++{
++    uint32_t value = v7m_pop_exception_frame(env, is_user, instruction_pc);
+     if(env->v7m.exception_phase_fault == 0) {
+         env->regs[reg] = value;
+     }
+@@ -1341,6 +1343,14 @@
+     bool fp_unstack_started = false;
+ 
+     type = env->regs[15];
++    /* RSFSC permits the EXC_RETURN token when no instruction PC is known. */
++    uint32_t instruction_pc = type;
++    if(unlikely(dwt_data_trace_enabled)) {
++        if(env->dwt_exception_return_pc != UINT32_MAX) {
++            instruction_pc = env->dwt_exception_return_pc;
++        }
++        env->dwt_exception_return_pc = UINT32_MAX;
++    }
+     bool exception_was_secure = env->v7m.has_trustzone && (type & ARM_EXC_RETURN_ES_MASK);
+     int validation_fault = 0;
+     if(env->v7m.has_trustzone) {
+@@ -1469,7 +1479,7 @@
+         if(tz_v8m_should_pop_additional_registers(type)) {
+             uint32_t integrity = INTEGRITY_SIGN;
+             integrity |= (type & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
+-            uint32_t signature = v7m_pop_exception_frame(env, unstack_is_user);
++            uint32_t signature = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
+             /* PopStack() validates the signature only after a successful read. */
+             if(env->v7m.exception_phase_fault == 0 && signature != integrity) {
+                 tlib_printf(LOG_LEVEL_WARNING,
+@@ -1491,30 +1501,30 @@
+                 env->v7m.exception_phase_fault = ARMV7M_EXCP_SECURE;
+             }
+             /* Reserved */
+-            v7m_pop_exception_frame(env, unstack_is_user);
+-            v7m_pop_core_register(env, 4, unstack_is_user);
+-            v7m_pop_core_register(env, 5, unstack_is_user);
+-            v7m_pop_core_register(env, 6, unstack_is_user);
+-            v7m_pop_core_register(env, 7, unstack_is_user);
+-            v7m_pop_core_register(env, 8, unstack_is_user);
+-            v7m_pop_core_register(env, 9, unstack_is_user);
+-            v7m_pop_core_register(env, 10, unstack_is_user);
+-            v7m_pop_core_register(env, 11, unstack_is_user);
+-        }
+-    }
+-
+-    v7m_pop_core_register(env, 0, unstack_is_user);
+-    v7m_pop_core_register(env, 1, unstack_is_user);
+-    v7m_pop_core_register(env, 2, unstack_is_user);
+-    v7m_pop_core_register(env, 3, unstack_is_user);
+-    v7m_pop_core_register(env, 12, unstack_is_user);
+-    v7m_pop_core_register(env, 14, unstack_is_user);
++            v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 4, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 5, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 6, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 7, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 8, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 9, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 10, unstack_is_user, instruction_pc);
++            v7m_pop_core_register(env, 11, unstack_is_user, instruction_pc);
++        }
++    }
++
++    v7m_pop_core_register(env, 0, unstack_is_user, instruction_pc);
++    v7m_pop_core_register(env, 1, unstack_is_user, instruction_pc);
++    v7m_pop_core_register(env, 2, unstack_is_user, instruction_pc);
++    v7m_pop_core_register(env, 3, unstack_is_user, instruction_pc);
++    v7m_pop_core_register(env, 12, unstack_is_user, instruction_pc);
++    v7m_pop_core_register(env, 14, unstack_is_user, instruction_pc);
+     /* Do not commit values read after an unstacking fault. */
+-    uint32_t return_address = v7m_pop_exception_frame(env, unstack_is_user);
++    uint32_t return_address = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
+     if(env->v7m.exception_phase_fault == 0) {
+         env->regs[15] = return_address & ~1;
+     }
+-    uint32_t stacked_xpsr = v7m_pop_exception_frame(env, unstack_is_user);
++    uint32_t stacked_xpsr = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
+     if(env->v7m.exception_phase_fault == 0) {
+         xpsr = stacked_xpsr;
+     }
+@@ -1564,19 +1574,19 @@
+             } else {
+                 fp_unstack_started = true;
+                 for(int i = 0; i < 8; ++i) {
+-                    env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user);
+-                    env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user)) << 32;
++                    env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
++                    env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user, instruction_pc)) << 32;
+                 }
+-                vfp_set_fpscr(env, v7m_pop_exception_frame(env, unstack_is_user));
+-                env->v7m.vpr = v7m_pop_exception_frame(env, unstack_is_user);
++                vfp_set_fpscr(env, v7m_pop_exception_frame(env, unstack_is_user, instruction_pc));
++                env->v7m.vpr = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
+ 
+                 if(arm_feature(env, ARM_FEATURE_V8)) {
+                     /* At this point, the internal state is Secure, so it's OK to just use env->secure here,
+                      * instead of `type.S` bit*/
+                     if(env->secure && (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) {
+                         for(int i = 8; i < 16; ++i) {
+-                            env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user);
+-                            env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user)) << 32;
++                            env->vfp.regs[i] = v7m_pop_exception_frame(env, unstack_is_user, instruction_pc);
++                            env->vfp.regs[i] |= ((uint64_t)v7m_pop_exception_frame(env, unstack_is_user, instruction_pc)) << 32;
+                         }
+                     }
+                 }
+@@ -1717,12 +1727,23 @@
+     env->v7m.ccr[is_secure] = value & ~V7M_CCR_NOT_BANKED_FIELDS;
+ }
+ 
+-static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val, bool is_secure, uint32_t watch_access)
++static uint32_t v7m_dwt_trace_pc_from_host(CPUState *env, uintptr_t host_pc)
++{
++    TranslationBlock *tb = tb_find_pc(host_pc);
++    target_ulong data[TARGET_INSN_START_WORDS];
++    if(tb && cpu_get_data_for_pc(env, tb, host_pc, true, data, false) >= 0) {
++        return data[0];
++    }
++    return UINT32_MAX;
++}
++
++static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val, bool is_secure, uint32_t watch_access,
++                                    uint32_t instruction_pc)
+ {
+     bool success = v7m_store_helper(env, *address, val, ARM_M_AT_LAZYFP,
+                                     !!(env->v7m.fpccr[is_secure] & FIELD_MASK(V7M_FPCCR, USER)), is_secure) == 0;
+     if(success && unlikely(watch_access != 0)) {
+-        v7m_report_dwt_data_access(env, *address, val, sizeof(val), watch_access);
++        v7m_report_dwt_data_access(env, *address, val, sizeof(val), watch_access, instruction_pc);
+     }
+     *address += 4;
+     return success;
+@@ -1750,7 +1771,11 @@
+          * so for D7, up to S14, S15 are preserved, and so on
+          */
+         uint32_t watch_access = 0;
++        uint32_t instruction_pc = UINT32_MAX;
+         if(fault_pc != NULL && unlikely(dwt_data_accesses_enabled)) {
++            if(dwt_data_trace_enabled) {
++                instruction_pc = v7m_dwt_trace_pc_from_host(env, (uintptr_t)fault_pc);
++            }
+             watch_access = V7M_DWT_WRITE | V7M_DWT_LAZY_FP;
+             if(env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_MONRDY_MASK) {
+                 watch_access |= V7M_DWT_MONITOR_READY;
+@@ -1764,28 +1789,28 @@
+             env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, is_secure);
+         }
+         for(int i = 0; !failed && i < 8; ++i) {
+-            if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access) ||
+-               !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access)) {
++            if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access, instruction_pc) ||
++               !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access, instruction_pc)) {
+                 failed = true;
+                 break;
+             }
+         }
+         if(!failed) {
+             uint32_t fpscr = vfp_get_fpscr(env);
+-            failed = !lsp_store_helper(env, &address, fpscr, is_secure, watch_access);
++            failed = !lsp_store_helper(env, &address, fpscr, is_secure, watch_access, instruction_pc);
+         }
+ 
+         if(!failed && arm_feature(env, ARM_FEATURE_V8)) {
+             if(arm_feature(env, ARM_FEATURE_MVE)) {
+-                failed = !lsp_store_helper(env, &address, env->v7m.vpr, is_secure, watch_access);
++                failed = !lsp_store_helper(env, &address, env->v7m.vpr, is_secure, watch_access, instruction_pc);
+             } else {
+                 /* Write UNKNOWN if MVE is not implemented */
+-                failed = !lsp_store_helper(env, &address, 0xBADCAFEE, is_secure, watch_access);
++                failed = !lsp_store_helper(env, &address, 0xBADCAFEE, is_secure, watch_access, instruction_pc);
+             }
+             if(!failed && is_secure && (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) {
+                 for(int i = 8; i < 16; ++i) {
+-                    if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access) ||
+-                       !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access)) {
++                    if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access, instruction_pc) ||
++                       !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access, instruction_pc)) {
+                         failed = true;
+                         break;
+                     }
+@@ -5312,6 +5337,9 @@
+ 
+     if(!link && addr >= ARM_M_FNC_RETURN_MIN) {
+         //  FNC_RETURN or EXC_RETURN is in the register, continue without clearing the lowest bit to process it later
++        if(unlikely(dwt_data_trace_enabled)) {
++            env->dwt_exception_return_pc = v7m_dwt_trace_pc_from_host(env, (uintptr_t)GETPC());
++        }
+         env->v7m.can_do_exception_return = 1;
+         env->regs[15] = addr;
+         return;
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -878,6 +878,9 @@
+ #ifdef TARGET_PROTO_ARM_M
+     gen_helper_v8m_bx_update_pc(cpu_env, var);
+     if(allow_exc_return) {
++        if(unlikely(dwt_data_trace_enabled)) {
++            store_cpu_field(tcg_const_i32(s->dwt_instruction_pc), dwt_exception_return_pc);
++        }
+         store_cpu_field(tcg_const_i32(1), v7m.can_do_exception_return);
+     }
+ #else
+@@ -16771,6 +16774,8 @@
+     }
+     if(unlikely(dwt_instruction_matching_enabled) && dwt_instruction_matches_at(start_pc)) {
+         dc->dwt_instruction_match = true;
++    }
++    if(dc->dwt_instruction_match || unlikely(dwt_data_accesses_enabled)) {
+         dc->dwt_instruction_pc = start_pc;
+     }
+ #endif
+diff --git a/cpu-exec.c b/cpu-exec.c
+--- a/cpu-exec.c
++++ b/cpu-exec.c
+@@ -415,7 +415,11 @@
+                         /* Re-run interrupt arbitration after restoring the
+                          * preempted execution state. */
+                         continue;
+-                    } else if(env->v7m.has_trustzone && env->regs[15] >= ARM_M_FNC_RETURN_MIN) {
++                    }
++                    if(unlikely(dwt_data_trace_enabled)) {
++                        env->dwt_exception_return_pc = UINT32_MAX;
++                    }
++                    if(env->v7m.has_trustzone && env->regs[15] >= ARM_M_FNC_RETURN_MIN) {
+                         do_v7m_secure_return(env);
+                         next_tb = 0;
+                         continue;

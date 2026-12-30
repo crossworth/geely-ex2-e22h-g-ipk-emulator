@@ -1,0 +1,596 @@
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -12,6 +12,7 @@
+ #include "translate_trustzone.h"
+ #include "arch_callbacks.h"
+ #include "pmu.h"
++#include "unwind.h"
+ 
+ #ifdef HOST_WORDS_BIGENDIAN
+ #warning "FP state preservation will not work correctly on big-endian hosts"
+@@ -1114,7 +1115,15 @@
+     return 1;
+ }
+ 
+-static int v7m_push(CPUState *env, uint32_t val, bool is_user)
++enum V7MDWTAccessFlags {
++    V7M_DWT_WRITE = 1u << 0,
++    V7M_DWT_LAZY_FP = 1u << 1,
++    V7M_DWT_MONITOR_READY = 1u << 2,
++    V7M_DWT_STACKING_EXCEPTION_SHIFT = 8,
++    V7M_DWT_STACKING_EXCEPTION_SECURE = 1u << 31,
++};
++
++static int v7m_push(CPUState *env, uint32_t val, bool is_user, uint32_t stacking_exception)
+ {
+     uint32_t address = env->regs[13] - 4;
+     /* PushStack() allocates the complete frame even if a stacking access
+@@ -1124,7 +1133,15 @@
+     if(env->v7m.exception_phase_fault != 0) {
+         return 1;
+     }
+-    return v7m_store_helper(env, address, val, ARM_M_AT_STACK, is_user, env->secure);
++    int fault = v7m_store_helper(env, address, val, ARM_M_AT_STACK, is_user, env->secure);
++    if(!fault && unlikely(dwt_data_accesses_enabled)) {
++        uint32_t access = V7M_DWT_WRITE | ((stacking_exception & ~BANKED_SECURE_EXCP_BIT) << V7M_DWT_STACKING_EXCEPTION_SHIFT);
++        if(stacking_exception & BANKED_SECURE_EXCP_BIT) {
++            access |= V7M_DWT_STACKING_EXCEPTION_SECURE;
++        }
++        v7m_report_dwt_data_access(env, address, val, sizeof(val), access);
++    }
++    return fault;
+ }
+ 
+ static uint32_t v7m_pop(CPUState *env)
+@@ -1143,7 +1160,11 @@
+     /* PopStack() abandons frame reads after the first fault, but continues
+      * advancing SP so the complete frame can be consumed on Lockup. */
+     if(env->v7m.exception_phase_fault == 0) {
+-        v7m_load_helper(env, env->regs[13], &val, ARM_M_AT_STACK, is_user, env->secure);
++        uint32_t address = env->regs[13];
++        int fault = v7m_load_helper(env, address, &val, ARM_M_AT_STACK, is_user, env->secure);
++        if(!fault && unlikely(dwt_data_accesses_enabled)) {
++            v7m_report_dwt_data_access(env, address, val, sizeof(val), 0);
++        }
+     }
+     env->regs[13] += 4;
+     return val;
+@@ -1669,10 +1690,13 @@
+     env->v7m.ccr[is_secure] = value & ~V7M_CCR_NOT_BANKED_FIELDS;
+ }
+ 
+-static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val, bool is_secure)
++static inline bool lsp_store_helper(CPUState *env, uint32_t *address, uint32_t val, bool is_secure, uint32_t watch_access)
+ {
+     bool success = v7m_store_helper(env, *address, val, ARM_M_AT_LAZYFP,
+                                     !!(env->v7m.fpccr[is_secure] & FIELD_MASK(V7M_FPCCR, USER)), is_secure) == 0;
++    if(success && unlikely(watch_access != 0)) {
++        v7m_report_dwt_data_access(env, *address, val, sizeof(val), watch_access);
++    }
+     *address += 4;
+     return success;
+ }
+@@ -1698,6 +1722,13 @@
+         /* Remember, we operate with double-precision aliases here
+          * so for D7, up to S14, S15 are preserved, and so on
+          */
++        uint32_t watch_access = 0;
++        if(fault_pc != NULL && unlikely(dwt_data_accesses_enabled)) {
++            watch_access = V7M_DWT_WRITE | V7M_DWT_LAZY_FP;
++            if(env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_MONRDY_MASK) {
++                watch_access |= V7M_DWT_MONITOR_READY;
++            }
++        }
+         bool failed = access_denied;
+         env->v7m.exception_phase = V7M_EXCEPTION_PHASE_LAZY_FP;
+         env->v7m.exception_phase_fault = 0;
+@@ -1706,28 +1737,28 @@
+             env->v7m.exception_phase_fault = v7m_exception_number_with_security(env, ARMV7M_EXCP_USAGE, is_secure);
+         }
+         for(int i = 0; !failed && i < 8; ++i) {
+-            if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure) ||
+-               !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure)) {
++            if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access) ||
++               !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access)) {
+                 failed = true;
+                 break;
+             }
+         }
+         if(!failed) {
+             uint32_t fpscr = vfp_get_fpscr(env);
+-            failed = !lsp_store_helper(env, &address, fpscr, is_secure);
++            failed = !lsp_store_helper(env, &address, fpscr, is_secure, watch_access);
+         }
+ 
+         if(!failed && arm_feature(env, ARM_FEATURE_V8)) {
+             if(arm_feature(env, ARM_FEATURE_MVE)) {
+-                failed = !lsp_store_helper(env, &address, env->v7m.vpr, is_secure);
++                failed = !lsp_store_helper(env, &address, env->v7m.vpr, is_secure, watch_access);
+             } else {
+                 /* Write UNKNOWN if MVE is not implemented */
+-                failed = !lsp_store_helper(env, &address, 0xBADCAFEE, is_secure);
++                failed = !lsp_store_helper(env, &address, 0xBADCAFEE, is_secure, watch_access);
+             }
+             if(!failed && is_secure && (env->v7m.fpccr[M_REG_COMMON] & ARM_FPCCR_TS_MASK) > 0) {
+                 for(int i = 8; i < 16; ++i) {
+-                    if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure) ||
+-                       !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure)) {
++                    if(!lsp_store_helper(env, &address, env->vfp.regs[i], is_secure, watch_access) ||
++                       !lsp_store_helper(env, &address, env->vfp.regs[i] >> 32, is_secure, watch_access)) {
+                         failed = true;
+                         break;
+                     }
+@@ -1812,6 +1843,15 @@
+            (!in_handler_mode(env) ? FIELD_MASK(V7M_FPCCR, THREAD) : 0);
+ }
+ 
++static uint32_t (*v7m_dwt_monitor_ready_callback)(int32_t);
++
++void tlib_set_dwt_monitor_ready_callback(void *callback)
++{
++    v7m_dwt_monitor_ready_callback = callback;
++}
++
++EXC_VOID_1(tlib_set_dwt_monitor_ready_callback, void *, callback)
++
+ static inline void fpccr_update(CPUState *env, uint32_t frameptr, int original_exception, uint32_t owner_flags)
+ {
+     bool is_secure = env->secure;
+@@ -1828,6 +1868,9 @@
+      * acknowledged original exception temporarily hidden. */
+     uint32_t ready_ns = tlib_nvic_get_fpccr_ready_bits(original_exception, M_REG_NS);
+     uint32_t ready_s = tlib_nvic_get_fpccr_ready_bits(original_exception, M_REG_S);
++    if(v7m_dwt_monitor_ready_callback && v7m_dwt_monitor_ready_callback(original_exception)) {
++        ready_s |= ARM_FPCCR_MONRDY_MASK;
++    }
+     uint32_t common_ready_mask = FIELD_MASK(V7M_FPCCR, HFRDY) | FIELD_MASK(V7M_FPCCR, BFRDY) | FIELD_MASK(V7M_FPCCR, SFRDY) |
+                                  FIELD_MASK(V7M_FPCCR, MONRDY);
+     uint32_t banked_ready_mask = FIELD_MASK(V7M_FPCCR, MMRDY) | FIELD_MASK(V7M_FPCCR, UFRDY);
+@@ -2053,7 +2096,7 @@
+     return result;
+ }
+ 
+-static int v7m_prepare_exception_taken(CPUState *env, uint32_t *lr, bool secure_target, bool do_tailchain)
++static int v7m_prepare_exception_taken(CPUState *env, uint32_t *lr, bool secure_target, bool do_tailchain, int active_exception)
+ {
+     int stack_status = 0;
+ 
+@@ -2076,21 +2119,21 @@
+                 bool additional_state_already_present = do_tailchain && !previous_exception_was_secure;
+                 if((*lr & ARM_EXC_RETURN_DCRS_MASK) && !additional_state_already_present) {
+                     tlib_printf(LOG_LEVEL_NOISY, "Pushing additional state context registers on stack");
+-                    stack_status |= v7m_push(env, env->regs[11], false);
+-                    stack_status |= v7m_push(env, env->regs[10], false);
+-                    stack_status |= v7m_push(env, env->regs[9], false);
+-                    stack_status |= v7m_push(env, env->regs[8], false);
+-                    stack_status |= v7m_push(env, env->regs[7], false);
+-                    stack_status |= v7m_push(env, env->regs[6], false);
+-                    stack_status |= v7m_push(env, env->regs[5], false);
+-                    stack_status |= v7m_push(env, env->regs[4], false);
++                    stack_status |= v7m_push(env, env->regs[11], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[10], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[9], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[8], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[7], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[6], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[5], false, active_exception);
++                    stack_status |= v7m_push(env, env->regs[4], false, active_exception);
+                     /* Marked as reserved in docs */
+-                    stack_status |= v7m_push(env, 0xDEADBEEF, false);
++                    stack_status |= v7m_push(env, 0xDEADBEEF, false, active_exception);
+                     /* Push integrity signature */
+                     uint32_t integrity = INTEGRITY_SIGN;
+                     /* Set SFTC bit */
+                     integrity |= (*lr & ARM_EXC_RETURN_NFPCA_MASK) >> ARM_EXC_RETURN_NFPCA;
+-                    stack_status |= v7m_push(env, integrity, false);
++                    stack_status |= v7m_push(env, integrity, false, active_exception);
+ 
+                     /* On transition between security states, let's clear registers (RWBND) */
+                     for(int i = 0; i <= 12; ++i) {
+@@ -2355,41 +2398,41 @@
+                 if(arm_feature(env, ARM_FEATURE_V8)) {
+                     if(push_callee_frame) {
+                         for(int i = 15; i >= 8; --i) {
+-                            v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user);
+-                            v7m_push(env, env->vfp.regs[i], interrupted_is_user);
++                            v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user, active_exception);
++                            v7m_push(env, env->vfp.regs[i], interrupted_is_user, active_exception);
+                         }
+                     }
+                 }
+ 
+                 if(arm_feature(env, ARM_FEATURE_MVE)) {
+-                    v7m_push(env, env->v7m.vpr, interrupted_is_user);
++                    v7m_push(env, env->v7m.vpr, interrupted_is_user, active_exception);
+                 } else {
+                     /* Write UNKNOWN if MVE is not implemented */
+-                    v7m_push(env, 0xBADCAFEE, interrupted_is_user);
++                    v7m_push(env, 0xBADCAFEE, interrupted_is_user, active_exception);
+                 }
+ 
+                 uint32_t fpscr = vfp_get_fpscr(env);
+-                v7m_push(env, fpscr, interrupted_is_user);
++                v7m_push(env, fpscr, interrupted_is_user, active_exception);
+ 
+                 for(int i = 7; i >= 0; i--) {
+                     /* We need to swap low and high register parts, to pop them correctly on state restore.
+                      * The state can be restored on excp exit, or by specific load instructions */
+-                    v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user);
+-                    v7m_push(env, env->vfp.regs[i], interrupted_is_user);
++                    v7m_push(env, env->vfp.regs[i] >> 32, interrupted_is_user, active_exception);
++                    v7m_push(env, env->vfp.regs[i], interrupted_is_user, active_exception);
+                 }
+ 
+                 invalidate_vfp_regs(env, push_callee_frame, push_callee_frame);
+             }
+         }
+         /* Switch to the handler mode.  */
+-        stack_status |= v7m_push(env, xpsr, interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[15], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[14], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[12], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[3], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[2], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[1], interrupted_is_user);
+-        stack_status |= v7m_push(env, env->regs[0], interrupted_is_user);
++        stack_status |= v7m_push(env, xpsr, interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[15], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[14], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[12], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[3], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[2], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[1], interrupted_is_user, active_exception);
++        stack_status |= v7m_push(env, env->regs[0], interrupted_is_user, active_exception);
+         if(eager_fp_access_denied && env->v7m.exception_phase_fault == 0) {
+             env->v7m.fault_status[M_REG_NS] |= USAGE_FAULT_NOCP;
+             env->v7m.exception_phase_fault = ARMV7M_EXCP_USAGE;
+@@ -2420,7 +2463,7 @@
+         }
+     }
+ 
+-    int exception_taken_stack_status = v7m_prepare_exception_taken(env, &lr, secure_target, exception_taken_tailchain);
++    int exception_taken_stack_status = v7m_prepare_exception_taken(env, &lr, secure_target, exception_taken_tailchain, active_exception);
+     int exception_taken_stacking_fault = env->v7m.exception_phase_fault;
+     tlib_assert(!exception_taken_stack_status || exception_taken_stacking_fault != 0);
+     env->v7m.exception_phase_fault = 0;
+@@ -2435,7 +2478,7 @@
+             lockup_after_exception_taken = true;
+         }
+ 
+-        v7m_prepare_exception_taken(env, &lr, secure_target, true);
++        v7m_prepare_exception_taken(env, &lr, secure_target, true, active_exception);
+         env->v7m.exception_phase_fault = 0;
+     }
+ 
+@@ -2495,7 +2538,7 @@
+         tlib_assert(vector_fault_result == V7M_SYNCHRONOUS_FAULT_REPLACED);
+         v7m_acknowledge_replacement_exception(env, &active_exception, &secure_target);
+         if(env->v7m.has_trustzone) {
+-            v7m_prepare_exception_taken(env, &lr, secure_target, true);
++            v7m_prepare_exception_taken(env, &lr, secure_target, true, active_exception);
+             env->v7m.exception_phase_fault = 0;
+             switch_v7m_security_state(env, secure_target);
+         }
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -3465,6 +3465,21 @@
+ 
+ static void gen_exception_insn(DisasContext *s, int offset, int excp);
+ 
++#ifdef TARGET_PROTO_ARM_M
++static void gen_observed_fp_lsp(bool create_context)
++{
++    if(create_context) {
++        gen_helper_fp_lsp(cpu_env);
++    } else {
++        gen_helper_fp_lsp_no_context(cpu_env);
++    }
++    if(unlikely(dwt_data_accesses_enabled)) {
++        // An FP register operation can write a lazy frame without a guest load/store.
++        tcg_request_block_interrupt_check();
++    }
++}
++#endif
++
+ /* Disassemble a VFP instruction.  Returns nonzero if an error occurred
+    (ie. an undefined instruction).  */
+ static int disas_vfp_insn(CPUState *env, DisasContext *s, uint32_t insn)
+@@ -3502,7 +3517,7 @@
+      * WARNING: Currently the lazy state preservation will happen even if we hit an UNDEFINED instruction.
+      * We decided to ignore this problem for now.
+      */
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ #endif
+ 
+     precision = (enum arm_fp_precision)extract32(insn, 8, 2);
+@@ -9709,7 +9724,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     rn = load_reg(s, a->rn);
+     /*
+@@ -9748,7 +9763,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     offset = a->imm << msize;
+     if(!a->a) {
+@@ -9796,7 +9811,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qd = mve_qreg_ptr(a->qd);
+     qn = mve_qreg_ptr(a->qn);
+@@ -9821,7 +9836,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     if(vecfn && mve_no_predication(s)) {
+         vecfn(a->size, mve_qreg_offset(a->qd), mve_qreg_offset(a->qn), mve_qreg_offset(a->qm), 16, 16);
+@@ -9854,7 +9869,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qn = mve_qreg_ptr(a->qn);
+     qm = mve_qreg_ptr(a->qm);
+@@ -9887,7 +9902,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qn = mve_qreg_ptr(a->qn);
+     if(a->rm == 15) {
+@@ -9923,7 +9938,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qd = mve_qreg_ptr(a->qd);
+     rn = load_reg(s, a->rn);
+@@ -9956,7 +9971,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qd = mve_qreg_ptr(a->qd);
+     rn = load_reg(s, a->rn);
+@@ -9984,7 +9999,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qm = mve_qreg_ptr(a->qm);
+     rda = load_reg(s, a->rda);
+@@ -10205,7 +10220,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     addr = load_reg(s, a->rn);
+     qd = mve_qreg_ptr(a->qd);
+@@ -10290,7 +10305,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     offset = a->imm << msize;
+     if(!a->a) {
+@@ -10479,7 +10494,7 @@
+      * So we don't call vfp_access_check() and the callers must handle this.
+      */
+     if(regno != ARM_VFP_FPCXT_NS) {
+-        gen_helper_fp_lsp(cpu_env);
++        gen_observed_fp_lsp(true);
+     }
+     return fp_sysreg_check_continue;
+ }
+@@ -10590,7 +10605,7 @@
+              * behave the same as FPCXT_S writes.
+              */
+ 
+-            gen_helper_fp_lsp_no_context(cpu_env);
++            gen_observed_fp_lsp(false);
+         }
+         /* fall through */
+         case ARM_VFP_FPCXT_S: {
+@@ -10701,7 +10716,7 @@
+              * reads the same as FPCXT_S.
+              */
+ 
+-            gen_helper_fp_lsp_no_context(cpu_env);
++            gen_observed_fp_lsp(false);
+ 
+             tmp = tcg_temp_local_new_i32();
+             sfpa = tcg_temp_local_new_i32();
+@@ -11002,7 +11017,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /* T1 encoding */
+     uint32_t first_reg = a->vd;
+@@ -11059,7 +11074,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /*
+      * When we handle a right shift insn using a left-shift helper
+@@ -11209,7 +11224,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /*
+      * We have to do a conversion between the encoded size and
+@@ -11256,7 +11271,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /*
+      * We pre-calculate the mask length here to avoid having
+@@ -11290,7 +11305,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     gen_mve_vpst(s, a->mask);
+     mve_update_and_store_eci(s);
+@@ -11309,7 +11324,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     gen_helper_mve_vpnot(cpu_env);
+     /* This insn updates predication bits */
+@@ -11475,7 +11490,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qm = mve_qreg_ptr(a->qm);
+     qn = mve_qreg_ptr(a->qn);
+@@ -11692,7 +11707,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qda = mve_qreg_ptr(a->qda);
+     rm = load_reg(s, a->rm);
+@@ -11777,7 +11792,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     if(vecfn && mve_no_predication(s)) {
+         vecfn(a->size, mve_qreg_offset(a->qd), mve_qreg_offset(a->qm), 16, 16);
+@@ -11982,7 +11997,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     imm = decode_simd_immediate(a->imm, a->cmode, a->op);
+ 
+@@ -12080,7 +12095,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /* Convert Qreg index to Dreg for read_neon_element32() etc */
+     vd = a->qd * 2;
+@@ -12123,7 +12138,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /* Convert Qreg idx to Dreg for read_neon_element32() etc */
+     vd = a->qd * 2;
+@@ -12187,7 +12202,7 @@
+         return TRANS_STATUS_ILLEGAL_INSN;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     int beat = (a->h << 1) | (a->op1 & 1);
+     int vd = a->qn * 2 + beat / 2;
+@@ -12275,7 +12290,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qn = mve_qreg_ptr(a->qn);
+     qm = mve_qreg_ptr(a->qm);
+@@ -12426,7 +12441,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qn = mve_qreg_ptr(a->qn);
+     qm = mve_qreg_ptr(a->qm);
+@@ -12501,7 +12516,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /*
+      * This insn is subject to beat-wise execution. Partial execution
+@@ -12552,7 +12567,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     /*
+      * This insn is subject to beat-wise execution. Partial execution
+@@ -12706,7 +12721,7 @@
+         return TRANS_STATUS_SUCCESS;
+     }
+ 
+-    gen_helper_fp_lsp(cpu_env);
++    gen_observed_fp_lsp(true);
+ 
+     qd = mve_qreg_ptr(a->qd);
+     rdm = load_reg(s, a->rdm);

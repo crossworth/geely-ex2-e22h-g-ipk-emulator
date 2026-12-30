@@ -1,0 +1,101 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -93,6 +93,27 @@
+ 
+ EXC_VOID_2(tlib_set_debug_stack_limit, uint32_t, process, uint32_t, value)
+ 
++void tlib_set_debug_step(uint32_t enabled)
++{
++    cpu->v7m.debug_step = enabled != 0;
++    if(enabled) {
++        cpu->v7m.debug_step_exception = 0;
++        // A step can be requested after the debugger halts a sleeping core.
++        cpu->wfi = cpu->wfe = 0;
++    }
++}
++
++EXC_VOID_1(tlib_set_debug_step, uint32_t, enabled)
++
++uint32_t tlib_consume_debug_step_exception(void)
++{
++    uint32_t exception = cpu->v7m.debug_step_exception;
++    cpu->v7m.debug_step_exception = 0;
++    return exception;
++}
++
++EXC_INT_0(uint32_t, tlib_consume_debug_step_exception)
++
+ uint32_t tlib_configure_fpu_exception_reporting(void *callback)
+ {
+     return vfp_configure_exception_reporting(cpu, callback);
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -414,6 +414,8 @@
+         uint32_t exception_return_type;
+         bool locked_up;
+         bool vector_catch_reset_pending;
++        bool debug_step;
++        uint32_t debug_step_exception;
+         //  Exception return can only happen from a special set of instructions,
+         //  described in RKPSS and RHPFG. This field specifies whether we just
+         //  executed such instruction
+@@ -1176,7 +1178,8 @@
+ #ifdef TARGET_PROTO_ARM_M
+ static inline bool automatic_sleep_after_interrupt(CPUState *env)
+ {
+-    if(env->sleep_on_exception_exit) {
++    // An exception-return step re-enters Debug state before the next instruction.
++    if(env->sleep_on_exception_exit && !env->v7m.debug_step) {
+         env->wfi = 1;
+         return true;
+     }
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -2502,6 +2502,11 @@
+ 
+     /* Context (including the final vector PC after any derived fault) is
+      * committed. Preserve it and return before executing the handler. */
++    if(unlikely(env->v7m.debug_step) && !env->v7m.locked_up) {
++        env->v7m.debug_step = false;
++        env->v7m.debug_step_exception = env->v7m.exception;
++        env->exception_index = EXCP_RETURN_REQUEST;
++    }
+     if(unlikely(v7m_vector_catch_callback) && !env->v7m.locked_up) {
+         uint32_t cause = v7m_vector_catch_cause(env);
+         if((cause || env->v7m.exception == ARMV7M_EXCP_HARD) && v7m_vector_catch_callback(env->v7m.exception, cause)) {
+diff --git a/arch/arm/op_helper.c b/arch/arm/op_helper.c
+--- a/arch/arm/op_helper.c
++++ b/arch/arm/op_helper.c
+@@ -241,18 +241,28 @@
+ 
+ void HELPER(wfi)(void)
+ {
++#ifdef TARGET_PROTO_ARM_M
++    /* Armv8-M RTHTG allows WFI to retire immediately when stepping. */
++    if(unlikely(env->v7m.debug_step)) {
++        return;
++    }
++#endif
+     env->exception_index = EXCP_WFI;
+     env->wfi = 1;
+ }
+ 
+ void HELPER(wfe)(void)
+ {
+-    /* WFE should finish immediatly if an event register is set. */
+     if(env->event_register) {
+         env->event_register = 0;
+         return;
+     }
+ 
++#ifdef TARGET_PROTO_ARM_M
++    if(unlikely(env->v7m.debug_step)) {
++        return;
++    }
++#endif
+     env->exception_index = EXCP_WFI;
+     env->wfe = 1;
+ }

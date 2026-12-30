@@ -1,0 +1,388 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -115,6 +115,84 @@ void HELPER(dwt_report_instruction_match)(CPUState *env, uint32_t pc)
+         }
+     }
+ }
++
++static uint32_t (*dwt_data_access_callback)(uint32_t, uint32_t, uint32_t, uint32_t);
++bool dwt_data_accesses_enabled;
++
++/* A Cortex-M instruction can transfer at most 32 doublewords. Keep the
++ * completed accesses until the instruction has finished, so a later fault
++ * cannot be overtaken by a monitor exception from an earlier beat. */
++static struct {
++    uint32_t address;
++    uint32_t value;
++    uint32_t size;
++    uint32_t write;
++} dwt_data_accesses[64];
++static uint32_t dwt_data_access_count;
++
++void tlib_set_dwt_data_access_callback(void *callback)
++{
++    dwt_data_access_callback = callback;
++    dwt_data_accesses_enabled = callback != NULL;
++    dwt_data_access_count = 0;
++}
++
++EXC_VOID_1(tlib_set_dwt_data_access_callback, void *, callback)
++
++void HELPER(dwt_discard_data_accesses)(void)
++{
++    dwt_data_access_count = 0;
++}
++
++void HELPER(dwt_record_data_access)(uint32_t address, uint32_t value, uint32_t size, uint32_t write)
++{
++    if(!dwt_data_accesses_enabled) {
++        return;
++    }
++    uint32_t index = dwt_data_access_count++;
++    tlib_assert(index < ARRAY_SIZE(dwt_data_accesses));
++    dwt_data_accesses[index].address = address;
++    dwt_data_accesses[index].value = size == 4 ? value : value & ((1u << (8 * size)) - 1u);
++    dwt_data_accesses[index].size = size;
++    dwt_data_accesses[index].write = write;
++}
++
++void HELPER(dwt_retire_data_accesses)(CPUState *env, uint32_t fallthrough)
++{
++    uint32_t count = dwt_data_access_count;
++    dwt_data_access_count = 0;
++    /* A completed MMIO transaction may already have requested a block
++     * exit after the instruction, represented by MMU_EXTERNAL_FAULT. */
++    if(!count || !dwt_data_accesses_enabled || env->mmu_fault ||
++       (env->exception_index >= 0 && env->exception_index != MMU_EXTERNAL_FAULT)) {
++        return;
++    }
++
++    uint32_t pending = 0;
++    for(uint32_t index = 0; index < count; index++) {
++        pending |= dwt_data_access_callback(dwt_data_accesses[index].address, dwt_data_accesses[index].value,
++                                            dwt_data_accesses[index].size, dwt_data_accesses[index].write);
++    }
++    if(!pending || !fallthrough || env->exception_index >= 0) {
++        return;
++    }
++
++    /* All managed callbacks have returned. If there is a following
++     * instruction in this TB, restore its PC and ITSTATE and stop before
++     * executing it. At the end of the TB, normal IRQ arbitration applies. */
++    uintptr_t host_pc = (uintptr_t)GETPC();
++    TranslationBlock *tb = tb_find_pc(host_pc);
++    if(tb != NULL) {
++        int executed = cpu_restore_state_to_next_instruction(env, tb, host_pc);
++        if(executed >= 0) {
++            if(env->block_finished_hook_present) {
++                tlib_on_block_finished(tb->pc, executed);
++            }
++            env->exception_index = EXCP_INTERRUPT;
++            cpu_loop_exit_without_hook(env);
++        }
++    }
++}
+ #endif
+ 
+ uint32_t tlib_get_it_state()
+diff --git a/arch/arm/common.h b/arch/arm/common.h
+--- a/arch/arm/common.h
++++ b/arch/arm/common.h
+@@ -37,10 +37,44 @@ static inline void store_cpu_offset(TCGv var, int offset)
+ 
+ #define store_cpu_field(var, name) store_cpu_offset(var, offsetof(CPUState, name))
+ 
++#if defined(TARGET_PROTO_ARM_M) && defined(GENERATE_ARM_DWT_DATA_ACCESS)
++static inline void gen_dwt_data_access(TCGv_i32 address, TCGv_i32 value, uint32_t bytes, bool store)
++{
++    DisasContext *s = (DisasContext *)tcg->disas_context;
++    if(unlikely(dwt_data_accesses_enabled) && !s->dwt_suppress_data_access) {
++        TCGv_i32 size = tcg_const_i32(bytes);
++        TCGv_i32 write = tcg_const_i32(store);
++        gen_helper_dwt_record_data_access(address, value, size, write);
++        tcg_temp_free_i32(write);
++        tcg_temp_free_i32(size);
++        s->dwt_data_access = true;
++    }
++}
++
++static inline void gen_dwt_doubleword_access(TCGv_i32 address, TCGv_i64 value, bool store)
++{
++    if(unlikely(dwt_data_accesses_enabled)) {
++        TCGv_i32 word = tcg_temp_new_i32();
++        TCGv_i32 next_address = tcg_temp_new_i32();
++        tcg_gen_extrl_i64_i32(word, value);
++        gen_dwt_data_access(address, word, 4, store);
++        tcg_gen_addi_i32(next_address, address, 4);
++        tcg_gen_extrh_i64_i32(word, value);
++        gen_dwt_data_access(next_address, word, 4, store);
++        tcg_temp_free_i32(next_address);
++        tcg_temp_free_i32(word);
++    }
++}
++#else
++#define gen_dwt_data_access(address, value, bytes, store) do { } while(0)
++#define gen_dwt_doubleword_access(address, value, store) do { } while(0)
++#endif
++
+ static inline TCGv gen_ld32(TCGv addr, int index)
+ {
+     TCGv tmp = tcg_temp_local_new_i32();
+     tcg_gen_qemu_ld32u(tmp, addr, index);
++    gen_dwt_data_access(addr, tmp, 4, false);
+     return tmp;
+ }
+ 
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -188,6 +188,8 @@ typedef struct DisasContext {
+ #ifdef TARGET_PROTO_ARM_M
+     bool dwt_instruction_match;
+     uint32_t dwt_instruction_pc;
++    bool dwt_data_access;
++    bool dwt_suppress_data_access;
+ #endif
+ } DisasContext;
+ 
+@@ -576,6 +578,7 @@ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint3
+ void vfp_publish_exception_outputs(CPUState *env);
+ extern bool dwt_instruction_matching_enabled;
+ uint32_t dwt_instruction_matches_at(uint32_t pc);
++extern bool dwt_data_accesses_enabled;
+ 
+ bool need_fp_lazy_state_preservation(CPUState *env);
+ bool need_fp_context(CPUState *env);
+diff --git a/arch/arm/helper.h b/arch/arm/helper.h
+--- a/arch/arm/helper.h
++++ b/arch/arm/helper.h
+@@ -111,6 +111,9 @@ DEF_HELPER_2(vfp_set_fpscr, void, env, i32)
+ #ifdef TARGET_PROTO_ARM_M
+ DEF_HELPER_1(vfp_publish_exception_outputs, void, env)
+ DEF_HELPER_2(dwt_report_instruction_match, void, env, i32)
++DEF_HELPER_0(dwt_discard_data_accesses, void)
++DEF_HELPER_4(dwt_record_data_access, void, i32, i32, i32, i32)
++DEF_HELPER_2(dwt_retire_data_accesses, void, env, i32)
+ DEF_HELPER_1(vfp_get_vpr_p0, i32, env)
+ DEF_HELPER_2(vfp_set_vpr_p0, void, env, i32)
+ DEF_HELPER_1(is_fpu_context_active, i32, env)
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -36,7 +36,9 @@
+ 
+ #include "debug.h"
+ 
++#define GENERATE_ARM_DWT_DATA_ACCESS
+ #include "common.h"
++#undef GENERATE_ARM_DWT_DATA_ACCESS
+ #include "translate_vfp.h"
+ 
+ #define abort()                                                   \
+@@ -912,50 +914,59 @@ static inline TCGv gen_ld8s(TCGv addr, int index)
+ {
+     TCGv tmp = tcg_temp_local_new_i32();
+     tcg_gen_qemu_ld8s(tmp, addr, index);
++    gen_dwt_data_access(addr, tmp, 1, false);
+     return tmp;
+ }
+ static inline TCGv gen_ld8u(TCGv addr, int index)
+ {
+     TCGv tmp = tcg_temp_local_new_i32();
+     tcg_gen_qemu_ld8u(tmp, addr, index);
++    gen_dwt_data_access(addr, tmp, 1, false);
+     return tmp;
+ }
+ static inline TCGv gen_ld16s(TCGv addr, int index)
+ {
+     TCGv tmp = tcg_temp_local_new_i32();
+     tcg_gen_qemu_ld16s(tmp, addr, index);
++    gen_dwt_data_access(addr, tmp, 2, false);
+     return tmp;
+ }
+ static inline TCGv gen_ld16u(TCGv addr, int index)
+ {
+     TCGv tmp = tcg_temp_local_new_i32();
+     tcg_gen_qemu_ld16u(tmp, addr, index);
++    gen_dwt_data_access(addr, tmp, 2, false);
+     return tmp;
+ }
+ static inline TCGv_i64 gen_ld64(TCGv addr, int index)
+ {
+     TCGv_i64 tmp = tcg_temp_local_new_i64();
+     tcg_gen_qemu_ld64(tmp, addr, index);
++    gen_dwt_doubleword_access(addr, tmp, false);
+     return tmp;
+ }
+ static inline void gen_st8(TCGv val, TCGv addr, int index)
+ {
+     tcg_gen_qemu_st8(val, addr, index);
++    gen_dwt_data_access(addr, val, 1, true);
+     tcg_temp_free_i32(val);
+ }
+ static inline void gen_st16(TCGv val, TCGv addr, int index)
+ {
+     tcg_gen_qemu_st16(val, addr, index);
++    gen_dwt_data_access(addr, val, 2, true);
+     tcg_temp_free_i32(val);
+ }
+ static inline void gen_st32(TCGv val, TCGv addr, int index)
+ {
+     tcg_gen_qemu_st32(val, addr, index);
++    gen_dwt_data_access(addr, val, 4, true);
+     tcg_temp_free_i32(val);
+ }
+ static inline void gen_st64(TCGv_i64 val, TCGv addr, int index)
+ {
+     tcg_gen_qemu_st64(val, addr, index);
++    gen_dwt_doubleword_access(addr, val, true);
+     tcg_temp_free_i64(val);
+ }
+ 
+@@ -1253,6 +1264,7 @@ static inline void gen_vfp_ld(DisasContext *s, enum arm_fp_precision precision,
+         case DOUBLE_PRECISION: {
+             TCGv_i64 tmp = tcg_temp_new_i64();
+             tcg_gen_qemu_ld64(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_doubleword_access(addr, tmp, false);
+             tcg_gen_st_f64(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_temp_free_i64(tmp);
+             break;
+@@ -1260,6 +1272,7 @@ static inline void gen_vfp_ld(DisasContext *s, enum arm_fp_precision precision,
+         case SINGLE_PRECISION: {
+             TCGv_i32 tmp = tcg_temp_new_i32();
+             tcg_gen_qemu_ld32u(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_data_access(addr, tmp, 4, false);
+             tcg_gen_st_f32(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_temp_free_i32(tmp);
+             break;
+@@ -1267,6 +1280,7 @@ static inline void gen_vfp_ld(DisasContext *s, enum arm_fp_precision precision,
+         case HALF_PRECISION: {
+             TCGv_i32 tmp = tcg_temp_new_i32();
+             tcg_gen_qemu_ld16u(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_data_access(addr, tmp, 2, false);
+             tcg_gen_st_f32(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_temp_free_i32(tmp);
+             break;
+@@ -1283,6 +1297,7 @@ static inline void gen_vfp_st(DisasContext *s, enum arm_fp_precision precision,
+             TCGv_i64 tmp = tcg_temp_local_new_i64();
+             tcg_gen_ld_f64(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_gen_qemu_st64(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_doubleword_access(addr, tmp, true);
+             tcg_temp_free_i64(tmp);
+             break;
+         }
+@@ -1290,6 +1305,7 @@ static inline void gen_vfp_st(DisasContext *s, enum arm_fp_precision precision,
+             TCGv_i32 tmp = tcg_temp_local_new_i32();
+             tcg_gen_ld_f32(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_gen_qemu_st32(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_data_access(addr, tmp, 4, true);
+             tcg_temp_free_i32(tmp);
+             break;
+         }
+@@ -1297,6 +1313,7 @@ static inline void gen_vfp_st(DisasContext *s, enum arm_fp_precision precision,
+             TCGv_i32 tmp = tcg_temp_local_new_i32();
+             tcg_gen_ld_f32(tmp, cpu_env, vfp_reg_offset(precision, reg));
+             tcg_gen_qemu_st16(tmp, addr, context_to_mmu_index(s));
++            gen_dwt_data_access(addr, tmp, 2, true);
+             tcg_temp_free_i32(tmp);
+             break;
+         }
+@@ -1727,12 +1744,14 @@ static int disas_iwmmxt_insn(CPUState *env, DisasContext *s, uint32_t insn)
+             if((insn >> 28) == 0xf) { /* WLDRW wCx */
+                 tmp = tcg_temp_local_new_i32();
+                 tcg_gen_qemu_ld32u(tmp, addr, context_to_mmu_index(s));
++                gen_dwt_data_access(addr, tmp, 4, false);
+                 iwmmxt_store_creg(wrd, tmp);
+             } else {
+                 i = 1;
+                 if(insn & (1 << 8)) {
+                     if(insn & (1 << 22)) { /* WLDRD */
+                         tcg_gen_qemu_ld64(cpu_M0, addr, context_to_mmu_index(s));
++                        gen_dwt_doubleword_access(addr, cpu_M0, false);
+                         i = 0;
+                     } else { /* WLDRW wRd */
+                         tmp = gen_ld32(addr, context_to_mmu_index(s));
+@@ -1761,6 +1780,7 @@ static int disas_iwmmxt_insn(CPUState *env, DisasContext *s, uint32_t insn)
+                     if(insn & (1 << 22)) { /* WSTRD */
+                         tcg_temp_free_i32(tmp);
+                         tcg_gen_qemu_st64(cpu_M0, addr, context_to_mmu_index(s));
++                        gen_dwt_doubleword_access(addr, cpu_M0, true);
+                     } else { /* WSTRW wRd */
+                         tcg_gen_trunc_i64_i32(tmp, cpu_M0);
+                         gen_st32(tmp, addr, context_to_mmu_index(s));
+@@ -7979,6 +7999,10 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2, TCGv a
+     tcg_gen_brcondi_i32(TCG_COND_NE, has_reservation, 0, fail_label);
+     tcg_temp_free_i32(has_reservation);
+ 
++#ifdef TARGET_PROTO_ARM_M
++    /* These loads validate the emulator's reservation, not a guest read. */
++    s->dwt_suppress_data_access = true;
++#endif
+     switch(size) {
+         case 0:
+             tmp = gen_ld8u(addr, context_to_mmu_index(s));
+@@ -8003,6 +8027,9 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2, TCGv a
+         tcg_gen_brcond_i32(TCG_COND_NE, tmp, cpu_exclusive_high, fail_label);
+         tcg_temp_free_i32(tmp);
+     }
++#ifdef TARGET_PROTO_ARM_M
++    s->dwt_suppress_data_access = false;
++#endif
+     tmp = load_reg(s, rt);
+     switch(size) {
+         case 0:
+@@ -10827,6 +10854,7 @@ static void fp_sysreg_to_memory(DisasContext *s, void *opaque, TCGv_i32 value, b
+ 
+     if(do_access) {
+         tcg_gen_qemu_st32(value, addr, context_to_mmu_index(s));
++        gen_dwt_data_access(addr, value, 4, true);
+         tcg_temp_free_i32(value);
+     }
+ 
+@@ -10866,6 +10894,7 @@ static TCGv_i32 memory_to_fp_sysreg(DisasContext *s, void *opaque, bool do_acces
+     if(do_access) {
+         value = tcg_temp_new_i32();
+         tcg_gen_qemu_ld32u(value, addr, context_to_mmu_index(s));
++        gen_dwt_data_access(addr, value, 4, false);
+     }
+ 
+     if(a->w) {
+@@ -16805,6 +16834,9 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
+ {
+     DisasContext *dc = (DisasContext *)base;
+     bool was_in_it_block = dc->thumb && dc->condexec_mask;
++#ifdef TARGET_PROTO_ARM_M
++    dc->dwt_data_access = false;
++#endif
+ 
+     int insn_size = disas_insn(env, (DisasContext *)base);
+     if(insn_size < 0) {
+@@ -16828,6 +16860,11 @@ int gen_intermediate_code(CPUState *env, DisasContextBase *base)
+     }
+ 
+ #ifdef TARGET_PROTO_ARM_M
++    if(dc->dwt_data_access) {
++        TCGv_i32 fallthrough = tcg_const_i32(dc->base.is_jmp == DISAS_NEXT);
++        gen_helper_dwt_retire_data_accesses(cpu_env, fallthrough);
++        tcg_temp_free_i32(fallthrough);
++    }
+     if(dc->dwt_instruction_match) {
+         return 0;
+     }
+@@ -16984,6 +17021,15 @@ void gen_block_header_arch_action(TranslationBlock *tb)
+ 
+     gen_set_label(pmu_counters_disabled_label);
+ }
++#else
++void gen_block_header_arch_action(TranslationBlock *tb)
++{
++    if(unlikely(dwt_data_accesses_enabled)) {
++        /* A synchronous fault or debugger stop can abandon an instruction
++         * after it recorded an access but before its retirement callback. */
++        gen_helper_dwt_discard_data_accesses();
++    }
++}
+ #endif
+ 
+ //  TODO: These empty implementations are required due to problems with weak attribute.

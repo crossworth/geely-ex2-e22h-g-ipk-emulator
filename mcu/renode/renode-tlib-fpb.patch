@@ -1,0 +1,215 @@
+diff --git a/arch/arm/arch_exports.c b/arch/arm/arch_exports.c
+--- a/arch/arm/arch_exports.c
++++ b/arch/arm/arch_exports.c
+@@ -120,6 +120,72 @@
+ }
+ 
+ EXC_INT_1(uint32_t, tlib_configure_fpu_exception_reporting, void *, callback)
++
++/* Renode loads a separate native library for each CPU. The FPB peripheral
++ * restores this table along with its host callback. */
++static uint32_t (*fpb_match_callback)(uint32_t);
++static uint32_t fpb_comparators[8];
++static uint32_t fpb_enabled_mask;
++bool fpb_instruction_matching_enabled;
++
++void tlib_set_fpb_match_callback(void *callback)
++{
++    fpb_match_callback = callback;
++    fpb_instruction_matching_enabled = fpb_match_callback && fpb_enabled_mask;
++}
++
++EXC_VOID_1(tlib_set_fpb_match_callback, void *, callback)
++
++void tlib_set_fpb_comparator(uint32_t index, uint32_t value)
++{
++    if(index >= ARRAY_SIZE(fpb_comparators)) {
++        return;
++    }
++
++    fpb_comparators[index] = value;
++    fpb_enabled_mask = (fpb_enabled_mask & ~(1u << index)) | ((value & 1u) << index);
++    fpb_instruction_matching_enabled = fpb_match_callback && fpb_enabled_mask;
++}
++
++EXC_VOID_2(tlib_set_fpb_comparator, uint32_t, index, uint32_t, value)
++
++bool fpb_instruction_matches_at(uint32_t pc)
++{
++    for(uint32_t index = 0; index < ARRAY_SIZE(fpb_comparators); index++) {
++        if(fpb_comparators[index] == (pc | 1u)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void HELPER(fpb_check_instruction)(CPUState *env, uint32_t pc)
++{
++    if(!fpb_instruction_matching_enabled || env->exception_index >= 0 || !fpb_instruction_matches_at(pc)) {
++        return;
++    }
++
++    uint32_t action = fpb_match_callback(pc);
++    if(action == 0) {
++        return;
++    }
++
++    /* The instruction's entry metadata contains the original PC and
++     * ITSTATE. Exclude the matched instruction from the retired count. */
++    uintptr_t host_pc = (uintptr_t)GETPC();
++    TranslationBlock *tb = tb_find_pc(host_pc);
++    tlib_assert(tb != NULL);
++    int executed = cpu_restore_state_and_restore_instructions_count(env, tb, host_pc, false);
++    tlib_assert(executed >= 0);
++    if(env->block_finished_hook_present) {
++        tlib_on_block_finished(tb->pc, executed);
++    }
++
++    /* The peripheral already pended DebugMonitor when it selected it. */
++    tlib_assert(action == UINT32_MAX || action == ARMV7M_EXCP_DEBUG);
++    env->exception_index = action == UINT32_MAX ? EXCP_RETURN_REQUEST : EXCP_IRQ;
++    cpu_loop_exit_without_hook(env);
++}
+ 
+ /* Renode loads a separate native library for each CPU. These settings are
+  * owned by the DWT peripheral and restored by it with the host callback. */
+diff --git a/arch/arm/cpu.h b/arch/arm/cpu.h
+--- a/arch/arm/cpu.h
++++ b/arch/arm/cpu.h
+@@ -584,6 +584,8 @@
+ void vfp_trigger_exception();
+ uint32_t vfp_configure_exception_reporting(CPUState *env, void (*callback)(uint32_t));
+ void vfp_publish_exception_outputs(CPUState *env);
++extern bool fpb_instruction_matching_enabled;
++bool fpb_instruction_matches_at(uint32_t pc);
+ extern bool dwt_instruction_matching_enabled;
+ uint32_t dwt_instruction_matches_at(uint32_t pc);
+ extern bool dwt_data_accesses_enabled;
+diff --git a/arch/arm/helper.c b/arch/arm/helper.c
+--- a/arch/arm/helper.c
++++ b/arch/arm/helper.c
+@@ -3850,15 +3850,6 @@
+ inline int get_phys_addr(CPUState *env, uint32_t address, bool is_secure, int access_type, bool is_user, uint32_t *phys_ptr,
+                          int *prot, target_ulong *page_size, int no_page_fault)
+ {
+-#ifdef TARGET_PROTO_ARM_M
+-    if(unlikely(access_type == ACCESS_INST_FETCH && !env->thumb && !no_page_fault)) {
+-        /* Armv8-M ARM rule RSQLX: attempting to execute with EPSR.T clear
+-         * generates an INVSTATE UsageFault before the memory access. */
+-        env->exception_index = EXCP_INVSTATE;
+-        return TRANSLATE_FAIL;
+-    }
+-#endif
+-
+     /* Fast Context Switch Extension.  */
+     if(address < 0x02000000) {
+         address += env->cp15.c13_fcse;
+@@ -5437,11 +5428,12 @@
+             if(raise_secure_exception) {
+                 env->v7m.secure_fault_status |= SECURE_FAULT_INVEP;
+                 env->exception_index = EXCP_SECURE;
+-            } else {
+-                env->exception_index = EXCP_INVSTATE;
++                cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+             }
+-            cpu_loop_exit_restore(env, (uintptr_t)GETPC(), true);
+         }
++        /* A normal BX writes EPSR.T even when it clears the bit. The
++         * target's fetch and FPB match precede its INVSTATE UsageFault. */
++        env->thumb = pc & 1;
+         pc &= ~1;
+     }
+     /* For EXC_RETURN, we interrupt the block in translate.c, so we will next do `do_v7m_exception_exit`
+diff --git a/arch/arm/helper.h b/arch/arm/helper.h
+--- a/arch/arm/helper.h
++++ b/arch/arm/helper.h
+@@ -110,6 +110,7 @@
+ 
+ #ifdef TARGET_PROTO_ARM_M
+ DEF_HELPER_1(vfp_publish_exception_outputs, void, env)
++DEF_HELPER_2(fpb_check_instruction, void, env, i32)
+ DEF_HELPER_2(dwt_report_instruction_match, void, env, i32)
+ DEF_HELPER_0(dwt_discard_data_accesses, void)
+ DEF_HELPER_4(dwt_record_data_access, void, i32, i32, i32, i32)
+diff --git a/arch/arm/translate.c b/arch/arm/translate.c
+--- a/arch/arm/translate.c
++++ b/arch/arm/translate.c
+@@ -4397,6 +4397,13 @@
+ }
+ 
+ #ifdef TARGET_PROTO_ARM_M
++static void gen_fpb_instruction_match(uint32_t address)
++{
++    TCGv_i32 pc = tcg_const_i32(address);
++    gen_helper_fpb_check_instruction(cpu_env, pc);
++    tcg_temp_free_i32(pc);
++}
++
+ static void gen_dwt_instruction_match(DisasContext *s)
+ {
+     if(s->dwt_instruction_match) {
+@@ -4410,9 +4417,10 @@
+ static inline void gen_goto_tb(DisasContext *s, int n, uint32_t dest)
+ {
+ #ifdef TARGET_PROTO_ARM_M
+-    if(s->dwt_instruction_match) {
+-        /* Commit the branch destination before publishing the watchpoint,
+-         * then return to the CPU loop to arbitrate pending exceptions. */
++    if(s->dwt_instruction_match ||
++       (unlikely(fpb_instruction_matching_enabled) && fpb_instruction_matches_at(dest))) {
++        /* Publish a DWT watchpoint or arbitrate pending exceptions before
++         * the next instruction at an FPB breakpoint address. */
+         gen_set_pc_im(dest);
+         gen_dwt_instruction_match(s);
+         gen_exit_tb_no_chaining(s->base.tb);
+@@ -16673,10 +16681,26 @@
+     target_ulong fault_address = start_pc;
+ 
+ #ifdef TARGET_PROTO_ARM_M
++    bool fpb_match = unlikely(fpb_instruction_matching_enabled) && fpb_instruction_matches_at(start_pc);
++    if(fpb_match && start_pc != dc->base.tb->pc) {
++        /* Let the CPU loop handle pending exceptions before the breakpoint. */
++        return -1;
++    }
+     if(unlikely(!dc->thumb)) {
++        if(fpb_match) {
++            /* A fault on the first halfword precedes FPB. FPB in turn
++             * precedes INVSTATE when the instruction address is readable. */
++            lduw_err_code(start_pc, &fetch_err);
++            if(fetch_err) {
++                lduw_code(start_pc);
++            }
++        }
+         /* Armv8-M ARM rule RSQLX: no instruction can execute with
+          * EPSR.T clear. */
+         tcg_gen_insn_start(start_pc, pack_condexec(dc));
++        if(fpb_match) {
++            gen_fpb_instruction_match(start_pc);
++        }
+         gen_exception_insn(dc, 0, EXCP_INVSTATE);
+         LOCK_TB(dc->base.tb);
+         return 0;
+@@ -16740,6 +16764,11 @@
+     tcg_gen_insn_start(start_pc, pack_condexec(dc));
+ 
+ #ifdef TARGET_PROTO_ARM_M
++    /* Match the first halfword of a fetched instruction, before any IT
++     * condition check or instruction execution (Armv8-M RXPXS, RCJKK). */
++    if(fpb_match) {
++        gen_fpb_instruction_match(start_pc);
++    }
+     if(unlikely(dwt_instruction_matching_enabled) && dwt_instruction_matches_at(start_pc)) {
+         dc->dwt_instruction_match = true;
+         dc->dwt_instruction_pc = start_pc;
+@@ -16874,8 +16903,8 @@
+ 
+     int insn_size = disas_insn(env, (DisasContext *)base);
+     if(insn_size < 0) {
+-        /* The faulting instruction was not translated. Execute the preceding
+-         * instructions before looking up a block at the faulting PC. */
++        /* Execute the translated instructions before looking up the
++         * instruction that starts the next block. */
+         base->tb->icount--;
+         return 0;
+     }

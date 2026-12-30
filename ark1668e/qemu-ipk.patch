@@ -1,0 +1,690 @@
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -61,6 +61,9 @@
+ #include "hw/core/sysbus-fdt.h"
+ #include "hw/platform-bus.h"
+ #include "hw/qdev-properties.h"
++#include "hw/sd/sd.h"
++#include "hw/char/imx_serial.h"
++#include "chardev/char.h"
+ #include "hw/arm/fdt.h"
+ #include "hw/intc/arm_gic.h"
+ #include "hw/intc/arm_gicv3_common.h"
+@@ -769,7 +772,18 @@
+     return tcg_enabled() && cpu_isar_feature(aa64_nmi, cpu) &&
+            (vms->gic_version != VIRT_GIC_VERSION_2);
+ }
++
++static void ipk_mmio_alias(Object *owner, MemoryRegion *mem, SysBusDevice *dev,
++                          unsigned index, hwaddr address, const char *name)
++{
++    MemoryRegion *alias = g_new0(MemoryRegion, 1);
++    MemoryRegion *port = sysbus_mmio_get_region(dev, index);
+ 
++    memory_region_init_alias(alias, owner, name, port, 0,
++                             memory_region_size(port));
++    memory_region_add_subregion(mem, address, alias);
++}
++
+ static void create_gic(VirtMachineState *vms, MemoryRegion *mem)
+ {
+     MachineState *ms = MACHINE(vms);
+@@ -859,6 +873,12 @@
+         }
+     } else {
+         sysbus_mmio_map(gicbusdev, 1, vms->memmap[VIRT_GIC_CPU].base);
++        if (vms->ipk_boot_chain) {
++            ipk_mmio_alias(OBJECT(vms), mem, gicbusdev, 0, 0xe0b01000,
++                           "ipk.gic-dist");
++            ipk_mmio_alias(OBJECT(vms), mem, gicbusdev, 1, 0xe0b02000,
++                           "ipk.gic-cpu");
++        }
+         if (vms->virt) {
+             sysbus_mmio_map(gicbusdev, 2, vms->memmap[VIRT_GIC_HYP].base);
+             sysbus_mmio_map(gicbusdev, 3, vms->memmap[VIRT_GIC_VCPU].base);
+@@ -949,6 +969,10 @@
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+     memory_region_add_subregion(mem, base,
+                                 sysbus_mmio_get_region(s, 0));
++    if (vms->ipk_boot_chain && uart == VIRT_UART0) {
++        ipk_mmio_alias(OBJECT(vms), mem, s, 0, 0xe8200000, "ipk.uart0");
++        irq = 20;
++    }
+     sysbus_connect_irq(s, 0, qdev_get_gpio_in(vms->gic, irq));
+ 
+     nodename = g_strdup_printf("/pl011@%" PRIx64, base);
+@@ -1124,7 +1148,78 @@
+         create_gpio_keys(ms->fdt, pl061_dev, phandle);
+     } else {
+         create_secure_gpio_pwr(ms->fdt, pl061_dev, phandle);
++    }
++}
++
++static void create_ipk_hsuart(VirtMachineState *vms, DeviceState *dmac)
++{
++    MachineState *ms = MACHINE(vms);
++    DeviceState *uart = qdev_new(TYPE_IMX_SERIAL);
++    SysBusDevice *bus = SYS_BUS_DEVICE(uart);
++    const char *node = "/hsuart@e8000000";
++    int irq = vms->ipk_boot_chain ? 22 : 11;
++
++    qdev_prop_set_chr(uart, "chardev", qemu_chr_find("ipk-ucom"));
++    /* The ARK driver treats this bit as an actual receive overrun. */
++    qdev_prop_set_bit(uart, "rx-fifo-full-overrun", false);
++    sysbus_realize_and_unref(bus, &error_fatal);
++    sysbus_mmio_map(bus, 0, 0xe8000000);
++    sysbus_connect_irq(bus, 0, qdev_get_gpio_in(vms->gic, irq));
++    if (dmac) {
++        qdev_connect_gpio_out_named(uart, "rx-dma", 0,
++                                   qdev_get_gpio_in_named(dmac, "request", 14));
++    }
++    qemu_fdt_add_subnode(ms->fdt, node);
++    qemu_fdt_setprop_string(ms->fdt, node, "compatible", "arkmicro,ark-hsuart");
++    qemu_fdt_setprop_sized_cells(ms->fdt, node, "reg", 2, 0xe8000000, 2, 0x1000);
++    qemu_fdt_setprop_cells(ms->fdt, node, "interrupts", GIC_FDT_IRQ_TYPE_SPI,
++                          irq, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    qemu_fdt_setprop_cell(ms->fdt, node, "clocks", vms->clock_phandle);
++    qemu_fdt_setprop_string(ms->fdt, "/aliases", "hsserial0", node);
++}
++
++/* IPK storage boot probe. The RAM and interrupt controller remain those of virt. */
++static void create_ipk_emmc(VirtMachineState *vms, DeviceState *dmac)
++{
++    DriveInfo *drive = drive_get(IF_SD, 0, 0);
++    MachineState *ms = MACHINE(vms);
++    DeviceState *controller;
++    DeviceState *card;
++    const char *clock_node = "/ipk-emmc-clock";
++    const char *mmc_node = "/mmc@ec400000";
++    int irq = vms->ipk_boot_chain ? 26 : 10;
++    uint32_t clock;
++
++    if (!drive) {
++        return;
+     }
++
++    controller = sysbus_create_simple("ipk-dw-mshc", 0xec400000,
++                                      qdev_get_gpio_in(vms->gic, irq));
++    card = qdev_new(TYPE_EMMC);
++    qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(drive), &error_fatal);
++    qdev_realize_and_unref(card, qdev_get_child_bus(controller, "sd-bus"), &error_fatal);
++
++    /* Advertise the original MMC register map to the original Linux driver. */
++    clock = qemu_fdt_alloc_phandle(ms->fdt);
++    qemu_fdt_add_subnode(ms->fdt, clock_node);
++    qemu_fdt_setprop_string(ms->fdt, clock_node, "compatible", "fixed-clock");
++    qemu_fdt_setprop_cell(ms->fdt, clock_node, "#clock-cells", 0);
++    qemu_fdt_setprop_cell(ms->fdt, clock_node, "clock-frequency", 100000000);
++    qemu_fdt_setprop_cell(ms->fdt, clock_node, "phandle", clock);
++    qemu_fdt_setprop_string(ms->fdt, "/pl011@9000000", "compatible", "arkmicro,ark-uart");
++    qemu_fdt_setprop_cell(ms->fdt, "/pl011@9000000", "current-speed", 115200);
++    qemu_fdt_add_subnode(ms->fdt, mmc_node);
++    qemu_fdt_setprop_string(ms->fdt, mmc_node, "compatible", "snps,dw-mshc");
++    qemu_fdt_setprop_sized_cells(ms->fdt, mmc_node, "reg", 2, 0xec400000, 2, 0x1000);
++    qemu_fdt_setprop_cells(ms->fdt, mmc_node, "interrupts", GIC_FDT_IRQ_TYPE_SPI,
++                          irq, GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    qemu_fdt_setprop_cell(ms->fdt, mmc_node, "clocks", clock);
++    qemu_fdt_setprop_string(ms->fdt, mmc_node, "clock-names", "ciu");
++    qemu_fdt_setprop_cell(ms->fdt, mmc_node, "fifo-depth", 64);
++    qemu_fdt_setprop_cell(ms->fdt, mmc_node, "bus-width", 8);
++    qemu_fdt_setprop(ms->fdt, mmc_node, "non-removable", NULL, 0);
++    create_ipk_hsuart(vms, dmac);
+ }
+ 
+ static void create_virtio_devices(const VirtMachineState *vms)
+@@ -2124,7 +2219,22 @@
+     bool has_ged = !vmc->no_ged;
+     unsigned int smp_cpus = machine->smp.cpus;
+     unsigned int max_cpus = machine->smp.max_cpus;
++    DeviceState *ipk_dmac = NULL;
+ 
++    if (!vms->ipk_boot_chain && (vms->ipk_recovery || vms->ipk_boot_args)) {
++        error_report("IPK recovery and handoff options require ipk-boot-chain");
++        exit(EXIT_FAILURE);
++    }
++    if (vms->ipk_boot_chain &&
++        (machine->kernel_filename || !drive_get(IF_SD, 0, 0) ||
++         smp_cpus != 2 || strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("cortex-a7")) ||
++         machine->ram_size != 512 * MiB ||
++         vms->gic_version != VIRT_GIC_VERSION_2)) {
++        error_report("ipk-boot-chain requires two Cortex-A7 CPUs, GICv2, "
++                     "512 MiB RAM, an SD interface drive and no -kernel");
++        exit(EXIT_FAILURE);
++    }
++
+     possible_cpus = mc->possible_cpu_arch_ids(machine);
+ 
+     /*
+@@ -2437,7 +2547,33 @@
+      * no backend is created the transport will just sit harmlessly idle.
+      */
+     create_virtio_devices(vms);
++    if (vms->ipk_boot_chain) {
++        ipk_dmac = sysbus_create_simple("ipk-axi-dmac", 0xe0000000,
++                                       qdev_get_gpio_in(vms->gic, 0));
++    }
++    create_ipk_emmc(vms, ipk_dmac);
++    if (vms->ipk_boot_chain) {
++        DriveInfo *sd_drive = drive_get(IF_SD, 0, 1);
++        DeviceState *sd_host, *uart1;
++
++        ipk_create_startup(vms, ipk_dmac);
++        sysbus_create_simple("ipk-musb", 0xe0100000,
++                             qdev_get_gpio_in(vms->gic, 14));
++        uart1 = qdev_new(TYPE_PL011);
++        qdev_prop_set_chr(uart1, "chardev", qemu_chr_find("ipk-uart1"));
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(uart1), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(uart1), 0, 0xe8300000);
++        sysbus_connect_irq(SYS_BUS_DEVICE(uart1), 0, qdev_get_gpio_in(vms->gic, 21));
++        sd_host = sysbus_create_simple("ipk-dw-mshc", 0xec800000,
++                                       qdev_get_gpio_in(vms->gic, 38));
++        if (sd_drive) {
++            DeviceState *card = qdev_new(TYPE_SD_CARD);
+ 
++            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(sd_drive), &error_fatal);
++            qdev_realize_and_unref(card, qdev_get_child_bus(sd_host, "sd-bus"), &error_fatal);
++        }
++    }
++
+     vms->fw_cfg = create_fw_cfg(vms, &address_space_memory);
+     rom_set_fw(vms->fw_cfg);
+ 
+@@ -2463,6 +2599,9 @@
+     vms->bootinfo.firmware_loaded = firmware_loaded;
+     vms->bootinfo.psci_conduit = vms->psci_conduit;
+     arm_load_kernel(ARM_CPU(first_cpu), machine, &vms->bootinfo);
++    if (vms->ipk_boot_chain) {
++        ipk_register_bootstrap(blk_by_legacy_dinfo(drive_get(IF_SD, 0, 0)));
++    }
+ 
+     vms->machine_done.notify = virt_machine_done;
+     qemu_add_machine_init_done_notifier(&vms->machine_done);
+@@ -2494,8 +2633,51 @@
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+ 
+     vms->virt = value;
++}
++
++static bool virt_get_ipk_boot_chain(Object *obj, Error **errp)
++{
++    return VIRT_MACHINE(obj)->ipk_boot_chain;
++}
++
++static void virt_set_ipk_boot_chain(Object *obj, bool value, Error **errp)
++{
++    VIRT_MACHINE(obj)->ipk_boot_chain = value;
++}
++
++static const char *const ipk_recovery_modes[] = { "off", "usb", "sd" };
++
++static char *virt_get_ipk_recovery(Object *obj, Error **errp)
++{
++    return g_strdup(ipk_recovery_modes[VIRT_MACHINE(obj)->ipk_recovery]);
+ }
+ 
++static void virt_set_ipk_recovery(Object *obj, const char *mode, Error **errp)
++{
++    for (unsigned i = 0; i < ARRAY_SIZE(ipk_recovery_modes); i++) {
++        if (!strcmp(mode, ipk_recovery_modes[i])) {
++            VIRT_MACHINE(obj)->ipk_recovery = i;
++            return;
++        }
++    }
++    error_setg(errp, "ipk-recovery must be off, usb or sd");
++}
++
++static char *virt_get_ipk_boot_args(Object *obj, Error **errp)
++{
++    const char *args = VIRT_MACHINE(obj)->ipk_boot_args;
++
++    return g_strdup(args ? args : "");
++}
++
++static void virt_set_ipk_boot_args(Object *obj, const char *args, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    g_free(vms->ipk_boot_args);
++    vms->ipk_boot_args = g_strdup(args);
++}
++
+ static bool virt_get_highmem(Object *obj, Error **errp)
+ {
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+@@ -3223,6 +3405,19 @@
+                                           "guest CPU which implements the ARM "
+                                           "Virtualization Extensions");
+ 
++    object_class_property_add_bool(oc, "ipk-boot-chain",
++                                   virt_get_ipk_boot_chain,
++                                   virt_set_ipk_boot_chain);
++    object_class_property_set_description(oc, "ipk-boot-chain",
++                                          "Enable the IPK SPL boot hardware");
++    object_class_property_add_str(oc, "ipk-recovery",
++                                  virt_get_ipk_recovery, virt_set_ipk_recovery);
++    object_class_property_set_description(oc, "ipk-recovery",
++                                          "IPK recovery strap setting");
++    object_class_property_add_str(oc, "ipk-boot-args",
++                                  virt_get_ipk_boot_args, virt_set_ipk_boot_args);
++    object_class_property_set_description(oc, "ipk-boot-args",
++                                          "IPK Linux handoff arguments");
+     object_class_property_add_bool(oc, "highmem", virt_get_highmem,
+                                    virt_set_highmem);
+     object_class_property_set_description(oc, "highmem",
+@@ -3393,6 +3588,11 @@
+     vms->oem_table_id = g_strndup(ACPI_BUILD_APPNAME8, 8);
+ }
+ 
++static void virt_instance_finalize(Object *obj)
++{
++    g_free(VIRT_MACHINE(obj)->ipk_boot_args);
++}
++
+ static const TypeInfo virt_machine_info = {
+     .name          = TYPE_VIRT_MACHINE,
+     .parent        = TYPE_MACHINE,
+@@ -3401,6 +3601,7 @@
+     .class_size    = sizeof(VirtMachineClass),
+     .class_init    = virt_machine_class_init,
+     .instance_init = virt_instance_init,
++    .instance_finalize = virt_instance_finalize,
+     .interfaces = (InterfaceInfo[]) {
+          { TYPE_HOTPLUG_HANDLER },
+          { }
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -13,6 +13,8 @@
+     imply NVDIMM
+     imply IOMMUFD
+     select ARM_GIC
++    select USB
++    select USB_STORAGE_CLASSIC
+     select ACPI
+     select ARM_SMMUV3
+     select GPIO_KEY
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -11,6 +11,7 @@
+ ), if_false: files('bus-stub.c'))
+ 
+ # usb host adapters
++system_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('ipk-musb.c'))
+ system_ss.add(when: 'CONFIG_USB_UHCI', if_true: files('hcd-uhci.c'))
+ system_ss.add(when: 'CONFIG_USB_OHCI', if_true: files('hcd-ohci.c'))
+ system_ss.add(when: 'CONFIG_USB_OHCI_PCI', if_true: files('hcd-ohci-pci.c'))
+--- a/hw/char/imx_serial.c
++++ b/hw/char/imx_serial.c
+@@ -102,7 +102,8 @@
+         /* Set ORE if FIFO is already full */
+         s->usr2 |= USR2_ORE;
+     } else {
+-        if (fifo32_num_used(&s->rx_fifo) == FIFO_SIZE - 1) {
++        if (s->rx_fifo_full_overrun &&
++            fifo32_num_used(&s->rx_fifo) == FIFO_SIZE - 1) {
+             /* Set OVRRUN on 32nd character in FIFO */
+             pushed_value |= URXD_ERR | URXD_OVRRUN;
+         }
+@@ -465,6 +466,8 @@
+ 
+ static const Property imx_serial_properties[] = {
+     DEFINE_PROP_CHR("chardev", IMXSerialState, chr),
++    DEFINE_PROP_BOOL("rx-fifo-full-overrun", IMXSerialState,
++                     rx_fifo_full_overrun, true),
+ };
+ 
+ static void imx_serial_class_init(ObjectClass *klass, void *data)
+--- a/include/hw/char/imx_serial.h
++++ b/include/hw/char/imx_serial.h
+@@ -103,6 +103,7 @@
+     MemoryRegion iomem;
+     QEMUTimer ageing_timer;
+     Fifo32 rx_fifo;
++    bool rx_fifo_full_overrun;
+ 
+     uint32_t usr1;
+     uint32_t usr2;
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -144,6 +144,9 @@
+     FWCfgState *fw_cfg;
+     PFlashCFI01 *flash[2];
+     bool secure;
++    bool ipk_boot_chain;
++    uint8_t ipk_recovery;
++    char *ipk_boot_args;
+     bool highmem;
+     bool highmem_compact;
+     bool highmem_ecam;
+@@ -214,4 +217,7 @@
+             vms->highmem_redists) ? 2 : 1;
+ }
+ 
++void ipk_create_startup(VirtMachineState *vms, DeviceState *dmac);
++void ipk_register_bootstrap(BlockBackend *emmc);
++
+ #endif /* QEMU_ARM_VIRT_H */
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -1,6 +1,14 @@
+ arm_ss = ss.source_set()
+ arm_ss.add(files('boot.c'))
+-arm_ss.add(when: 'CONFIG_ARM_VIRT', if_true: files('virt.c'))
++ipk_arm = [files('virt.c', 'ipk-startup.c', 'ipk-gpio.c', 'ipk-ecspi.c', 'ipk-axi-dmac.c',
++                 'ipk-i2s.c', 'ipk-lcdc.c', 'ipk-axi-scale.c', 'ipk-yuv.c',
++                 'ipk-vdec.c', 'ipk-mali.c', 'ipk-mali-vs.c',
++                 'ipk-mali-plbu.c', 'ipk-mali-raster.c', 'ipk-mali-fragment.c')]
++if host_os == 'darwin'
++  ipk_arm += [files('ipk-vdec-vt.c', 'ipk-vdec-h264.c', 'ipk-vdec-jpeg.c'), dependency('appleframeworks',
++              modules: ['VideoToolbox', 'CoreMedia', 'CoreVideo', 'CoreFoundation'])]
++endif
++arm_ss.add(when: 'CONFIG_ARM_VIRT', if_true: ipk_arm)
+ arm_ss.add(when: 'CONFIG_ACPI', if_true: files('virt-acpi-build.c'))
+ arm_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic_boards.c'))
+ arm_ss.add(when: 'CONFIG_EMCRAFT_SF2', if_true: files('msf2-som.c'))
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -13,6 +13,7 @@
+     imply NVDIMM
+     imply IOMMUFD
+     select ARM_GIC
++    select SSI
+     select USB
+     select USB_STORAGE_CLASSIC
+     select ACPI
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -1,5 +1,5 @@
+ system_ss.add(when: 'CONFIG_PL181', if_true: files('pl181.c'))
+-system_ss.add(when: 'CONFIG_SD', if_true: files('sd.c', 'core.c'))
++system_ss.add(when: 'CONFIG_SD', if_true: files('sd.c', 'core.c', 'ipk-dw-mshc.c'))
+ system_ss.add(when: 'CONFIG_SDHCI', if_true: files('sdhci.c'))
+ system_ss.add(when: 'CONFIG_SDHCI_PCI', if_true: files('sdhci-pci.c'))
+ system_ss.add(when: 'CONFIG_SSI_SD', if_true: files('ssi-sd.c'))
+--- a/include/hw/sd/sd.h
++++ b/include/hw/sd/sd.h
+@@ -114,6 +114,9 @@
+      * Return: byte value read
+      */
+     uint8_t (*read_byte)(SDState *sd);
++    /* Optional bulk prefix. Leave the remaining transfer to the byte methods. */
++    size_t (*read_blocks)(SDState *sd, void *buf, size_t length);
++    size_t (*write_blocks)(SDState *sd, const void *buf, size_t length);
+     bool (*receive_ready)(SDState *sd);
+     bool (*data_ready)(SDState *sd);
+     void (*set_voltage)(SDState *sd, uint16_t millivolts);
+--- a/hw/sd/core.c
++++ b/hw/sd/core.c
+@@ -124,7 +124,8 @@
+     if (card) {
+         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+ 
+-        for (size_t i = 0; i < length; i++) {
++        size_t done = sc->write_blocks ? sc->write_blocks(card, buf, length) : 0;
++        for (size_t i = done; i < length; i++) {
+             trace_sdbus_write(sdbus_name(sdbus), data[i]);
+             sc->write_byte(card, data[i]);
+         }
+@@ -154,7 +155,8 @@
+     if (card) {
+         SDCardClass *sc = SDMMC_COMMON_GET_CLASS(card);
+ 
+-        for (size_t i = 0; i < length; i++) {
++        size_t done = sc->read_blocks ? sc->read_blocks(card, buf, length) : 0;
++        for (size_t i = done; i < length; i++) {
+             data[i] = sc->read_byte(card);
+             trace_sdbus_read(sdbus_name(sdbus), data[i]);
+         }
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1039,6 +1039,30 @@
+     sd->erase_end = INVALID_ADDRESS;
+     sd->csd[14] |= 0x40;
+ 
++    /* Match the erased byte advertised for the eMMC user area. */
++    if (!sdsc && sd_is_emmc(sd) && !sd->boot_part_size &&
++        !sd->ext_csd[EXT_CSD_ERASED_MEM_CONT]) {
++        if (erase_end >= sd->size) {
++            sd->card_status |= OUT_OF_RANGE;
++            return;
++        }
++        if (erase_start > erase_end) {
++            sd->card_status |= ERASE_PARAM;
++            return;
++        }
++        for (erase_addr = erase_start; erase_addr <= erase_end; ) {
++            uint64_t bytes = MIN(erase_end - erase_addr + erase_len,
++                                 BDRV_REQUEST_MAX_BYTES);
++
++            if (!sd->blk || blk_pwrite_zeroes(sd->blk, erase_addr, bytes, 0) < 0) {
++                sd->card_status |= SD_ERROR;
++                return;
++            }
++            erase_addr += bytes;
++        }
++        return;
++    }
++
+     memset(sd->data, 0xff, erase_len);
+     for (erase_addr = erase_start; erase_addr <= erase_end;
+          erase_addr += erase_len) {
+@@ -2494,6 +2518,90 @@
+     }
+ 
+     return ret;
++}
++
++/* Coalesce complete CMD18 blocks while preserving the byte path for tails. */
++static size_t emmc_read_blocks(SDState *sd, void *buf, size_t length)
++{
++    if (sd->current_cmd != 18 || sd->state != sd_sendingdata_state ||
++        sd->data_offset || !sd->blk || !blk_is_inserted(sd->blk) ||
++        (sd->card_status & (ADDRESS_ERROR | WP_VIOLATION)) ||
++        sd->data_start >= sd->size) {
++        return 0;
++    }
++
++    uint32_t block_size = sd_blk_len(sd);
++    if (block_size == 0 || block_size > sizeof(sd->data)) {
++        return 0;
++    }
++    uint64_t available = (sd->size - sd->data_start) / block_size;
++    size_t blocks = MIN(length / block_size, available);
++    if (sd->multi_blk_cnt) {
++        blocks = MIN(blocks, sd->multi_blk_cnt);
++    }
++    if (blocks < 2) {
++        return 0;
++    }
++
++    size_t bytes = blocks * block_size;
++    uint64_t addr = sd->data_start + sd_bootpart_offset(sd);
++    trace_sdcard_read_block(addr, bytes);
++    if (blk_pread(sd->blk, addr, bytes, buf, 0) < 0) {
++        return 0;
++    }
++    memcpy(sd->data, (uint8_t *)buf + bytes - block_size, block_size);
++    sd->data_start += bytes;
++    if (sd->multi_blk_cnt) {
++        sd->multi_blk_cnt -= blocks;
++        if (sd->multi_blk_cnt == 0) {
++            sd->state = sd_transfer_state;
++        }
++    }
++    return bytes;
++}
++
++/* Keep the byte path for partial blocks and legacy write-protected media. */
++static size_t emmc_write_blocks(SDState *sd, const void *buf, size_t length)
++{
++    if (sd->current_cmd != 25 || sd->state != sd_receivingdata_state ||
++        sd->data_offset || !sd->blk || !blk_is_inserted(sd->blk) ||
++        (sd->card_status & (ADDRESS_ERROR | WP_VIOLATION)) ||
++        sd->size <= SDSC_MAX_CAPACITY || sd->data_start >= sd->size) {
++        return 0;
++    }
++
++    uint32_t block_size = sd->blk_len;
++    if (!block_size || block_size > sizeof(sd->data)) {
++        return 0;
++    }
++    uint64_t available = (sd->size - sd->data_start) / block_size;
++    size_t blocks = MIN(MIN(length, BDRV_REQUEST_MAX_BYTES) / block_size,
++                        available);
++    if (sd->multi_blk_cnt) {
++        blocks = MIN(blocks, sd->multi_blk_cnt);
++    }
++    if (blocks < 2) {
++        return 0;
++    }
++
++    size_t bytes = blocks * block_size;
++    uint64_t addr = sd->data_start + sd_bootpart_offset(sd);
++
++    trace_sdcard_write_block(addr, bytes);
++    if (blk_pwrite(sd->blk, addr, bytes, buf, 0) < 0) {
++        return 0;
++    }
++    memcpy(sd->data, (const uint8_t *)buf + bytes - block_size, block_size);
++    sd->data_start += bytes;
++    sd->blk_written += blocks;
++    sd->csd[14] |= 0x40;
++    if (sd->multi_blk_cnt) {
++        sd->multi_blk_cnt -= blocks;
++        if (!sd->multi_blk_cnt) {
++            sd->state = sd_transfer_state;
++        }
++    }
++    return bytes;
+ }
+ 
+ static bool sd_receive_ready(SDState *sd)
+@@ -2698,7 +2806,11 @@
+         }
+ 
+         blk_size = blk_getlength(sd->blk);
+-        if (blk_size > 0 && !is_power_of_2(blk_size)) {
++        /* High-capacity eMMC reports geometry in EXT_CSD sectors. */
++        bool emmc_sector_capacity = object_dynamic_cast(OBJECT(dev), TYPE_EMMC) &&
++            blk_size > SDSC_MAX_CAPACITY && blk_size % (1 << HWBLOCK_SHIFT) == 0 &&
++            (blk_size >> HWBLOCK_SHIFT) <= UINT32_MAX;
++        if (blk_size > 0 && !is_power_of_2(blk_size) && !emmc_sector_capacity) {
+             int64_t blk_size_aligned = pow2ceil(blk_size);
+             char *blk_size_str;
+ 
+@@ -2814,6 +2926,8 @@
+     dc->user_creatable = false;
+ 
+     sc->proto = &sd_proto_emmc;
++    sc->read_blocks = emmc_read_blocks;
++    sc->write_blocks = emmc_write_blocks;
+ 
+     sc->set_cid = emmc_set_cid;
+     sc->set_csd = emmc_set_csd;
+--- a/hw/char/imx_serial.c
++++ b/hw/char/imx_serial.c
+@@ -93,6 +93,8 @@
+     usr2 = s->usr2 & mask;
+ 
+     qemu_set_irq(s->irq, usr1 || usr2);
++    qemu_set_irq(s->rx_dma, (s->ucr1 & UCR1_RDMAEN) &&
++                 (s->ucr2 & UCR2_RXEN) && (s->usr1 & USR1_RRDY));
+ }
+ 
+ static void imx_serial_rx_fifo_push(IMXSerialState *s, uint32_t value)
+@@ -324,6 +326,7 @@
+             }
+         }
+         s->ucr2 = value & 0xffff;
++        imx_update(s);
+         break;
+ 
+     case 0x25: /* USR1 */
+@@ -462,6 +465,7 @@
+                           TYPE_IMX_SERIAL, 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->rx_dma, "rx-dma", 1);
+ }
+ 
+ static const Property imx_serial_properties[] = {
+--- a/include/hw/char/imx_serial.h
++++ b/include/hw/char/imx_serial.h
+@@ -65,6 +65,7 @@
+ #define USR2_RDR        (1<<0)    /* Receive data ready */
+ 
+ #define UCR1_TRDYEN     (1<<13)   /* Tx Ready Interrupt Enable */
++#define UCR1_RDMAEN     (1<<8)   /* Rx DMA request enable */
+ #define UCR1_RRDYEN     (1<<9)    /* Rx Ready Interrupt Enable */
+ #define UCR1_TXMPTYEN   (1<<6)    /* Tx Empty Interrupt Enable */
+ #define UCR1_UARTEN     (1<<0)    /* UART Enable */
+@@ -123,6 +124,7 @@
+     uint32_t ucr4;
+ 
+     qemu_irq irq;
++    qemu_irq rx_dma;
+     CharBackend chr;
+ };
+ 
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -865,6 +865,10 @@
+     CPUState parent_obj;
+ 
+     CPUARMState env;
++#ifndef CONFIG_USER_ONLY
++    hwaddr boot_handoff_pc;
++    void (*boot_handoff)(struct ArchCPU *cpu);
++#endif
+ 
+     /* Coprocessor information */
+     GHashTable *cp_regs;
+--- a/target/arm/helper.h
++++ b/target/arm/helper.h
+@@ -9,6 +9,9 @@
+ DEF_HELPER_FLAGS_3(sdiv, TCG_CALL_NO_RWG, s32, env, s32, s32)
+ DEF_HELPER_FLAGS_3(udiv, TCG_CALL_NO_RWG, i32, env, i32, i32)
+ DEF_HELPER_FLAGS_1(rbit, TCG_CALL_NO_RWG_SE, i32, i32)
++#ifndef CONFIG_USER_ONLY
++DEF_HELPER_1(arm_boot_handoff, void, env)
++#endif
+ 
+ #define PAS_OP(pfx)  \
+     DEF_HELPER_3(pfx ## add8, i32, i32, i32, ptr) \
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -28,6 +28,18 @@
+ 
+ #define SIGNBIT (uint32_t)0x80000000
+ #define SIGNBIT64 ((uint64_t)1 << 63)
++
++#ifndef CONFIG_USER_ONLY
++void HELPER(arm_boot_handoff)(CPUARMState *env)
++{
++    ARMCPU *cpu = env_archcpu(env);
++    int el = arm_current_el(env);
++
++    if (el > 0 && !(arm_sctlr(env, el) & SCTLR_M)) {
++        cpu->boot_handoff(cpu);
++    }
++}
++#endif
+ 
+ int exception_target_el(CPUARMState *env)
+ {
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -7669,6 +7669,14 @@
+ static void arm_tr_tb_start(DisasContextBase *dcbase, CPUState *cpu)
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
++#ifndef CONFIG_USER_ONLY
++    ARMCPU *arm_cpu = ARM_CPU(cpu);
++
++    if (arm_cpu->boot_handoff && !dc->thumb &&
++        dcbase->pc_first == arm_cpu->boot_handoff_pc) {
++        gen_helper_arm_boot_handoff(tcg_env);
++    }
++#endif
+ 
+     /* A note on handling of the condexec (IT) bits:
+      *
